@@ -7,6 +7,15 @@ USERS_DB="$DATA_DIR/users.csv"
 PLAYLISTS_ROOT="$DATA_DIR/playlists"
 EQ_DIR="$SCRIPT_DIR/eq_profiles"
 YT_SEARCH="$SCRIPT_DIR/ytsearch.sh"
+NOWPLAYING_UI="$SCRIPT_DIR/nowplaying_ui.py"
+TOMMYFI_TUI="$SCRIPT_DIR/tommyfi_tui.py"
+
+if [[ "${1:-}" != "--cli" && -t 0 && -t 1 && -f "$TOMMYFI_TUI" ]] && command -v python3 >/dev/null 2>&1; then
+    exec python3 "$TOMMYFI_TUI" "$@"
+fi
+if [[ "${1:-}" == "--cli" ]]; then
+    shift
+fi
 HISTORY_FILE=""
 EQ_STATE_FILE=""
 ACTIVE_EQ="off"
@@ -21,6 +30,7 @@ CREATED_PL_NAME=""
 MPV_REASON_LUA=""
 LAST_END_REASON=""
 LAST_MPV_RC=0
+PENDING_ACTION=""
 NEXT_YT_TITLE=""
 NEXT_YT_URL=""
 
@@ -445,61 +455,88 @@ update_history() {
 play_url() {
     local song_title=$1
     local song_url=$2
-    local cm_pid=""
+    local play_context=${3:-""}
     local reason_file=""
+    local action_file=""
+    local mpv_rc=0
     LAST_END_REASON=""
     LAST_MPV_RC=0
+    PENDING_ACTION=""
 
     init_mpv_lua
     reason_file="$(mktemp "${TMPDIR:-/tmp}/tommyfi_end.XXXXXX")"
+    action_file="$(mktemp "${TMPDIR:-/tmp}/tommyfi_act.XXXXXX")"
 
-    printf "playing: %s\n" "$song_title"
-    printf "Controls: [n/>] Next  [b/<] Prev  [q] Stop autoplay  |  EQ: %s\n" "$ACTIVE_EQ"
-    if command -v cmatrix >/dev/null 2>&1; then
-        cmatrix &
-        cm_pid=$!
-    fi
-    local -a mpv_opts=(
-        --no-video
-        --ytdl-format="bestaudio[acodec=opus]/bestaudio/best"
-        --script="$MPV_REASON_LUA"
-        --script-opts="tommyfi_reason=$reason_file"
-    )
-    if [[ -n "$ACTIVE_EQ_AF" ]]; then
-        mpv_opts+=(--af="$ACTIVE_EQ_AF")
-    fi
-    if ! command -v deno >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
-        mpv_opts+=(--ytdl-raw-options=js-runtimes=node)
-    fi
-    local mpv_rc=0
-    mpv "${mpv_opts[@]}" "$song_url" || mpv_rc=$?
-    if (( mpv_rc == 2 )); then
-        printf "Retrying via HLS (m3u8) stream...\n"
-        : > "$reason_file"
-        mpv_rc=0
-        local -a fallback_opts=(
+    if [[ -t 0 && -t 1 && -f "$NOWPLAYING_UI" ]] && command -v python3 >/dev/null 2>&1; then
+        local pl_dir
+        pl_dir="$(get_playlists_dir)"
+        local -a ui_args=(
+            --title "$song_title"
+            --url "$song_url"
+            --eq "$ACTIVE_EQ"
+            --context "$play_context"
+            --reason-file "$reason_file"
+            --lua-script "$MPV_REASON_LUA"
+            --fav-db "$FAVOURITES_DB"
+            --playlists-dir "$pl_dir"
+            --yt-search "$YT_SEARCH"
+            --action-file "$action_file"
+        )
+        if [[ -n "$ACTIVE_EQ_AF" ]]; then
+            ui_args+=(--eq-af "$ACTIVE_EQ_AF")
+        fi
+        if ! command -v deno >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+            ui_args+=(--use-node-js)
+        fi
+        python3 "$NOWPLAYING_UI" "${ui_args[@]}" || mpv_rc=$?
+    else
+        printf "playing: %s\n" "$song_title"
+        printf "Controls: [n/>] Next  [b/<] Prev  [q] Stop autoplay  |  EQ: %s\n" "$ACTIVE_EQ"
+        local -a mpv_opts=(
             --no-video
-            --ytdl-format="bestaudio[protocol^=m3u8]/bestaudio/best"
+            --ytdl-format="bestaudio[acodec=opus]/bestaudio/best"
             --script="$MPV_REASON_LUA"
             --script-opts="tommyfi_reason=$reason_file"
         )
         if [[ -n "$ACTIVE_EQ_AF" ]]; then
-            fallback_opts+=(--af="$ACTIVE_EQ_AF")
+            mpv_opts+=(--af="$ACTIVE_EQ_AF")
         fi
-        mpv "${fallback_opts[@]}" "$song_url" || mpv_rc=$?
-    fi
-    if [[ -n "$cm_pid" ]]; then
-        kill "$cm_pid" 2>/dev/null || true
-        wait "$cm_pid" 2>/dev/null || true
+        if ! command -v deno >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+            mpv_opts+=(--ytdl-raw-options=js-runtimes=node)
+        fi
+        mpv "${mpv_opts[@]}" "$song_url" || mpv_rc=$?
+        if (( mpv_rc == 2 )); then
+            printf "Retrying via HLS (m3u8) stream...\n"
+            : > "$reason_file"
+            mpv_rc=0
+            local -a fallback_opts=(
+                --no-video
+                --ytdl-format="bestaudio[protocol^=m3u8]/bestaudio/best"
+                --script="$MPV_REASON_LUA"
+                --script-opts="tommyfi_reason=$reason_file"
+            )
+            if [[ -n "$ACTIVE_EQ_AF" ]]; then
+                fallback_opts+=(--af="$ACTIVE_EQ_AF")
+            fi
+            if ! command -v deno >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+                fallback_opts+=(--ytdl-raw-options=js-runtimes=node)
+            fi
+            mpv "${fallback_opts[@]}" "$song_url" || mpv_rc=$?
+        fi
     fi
     if [[ -s "$reason_file" ]]; then
         LAST_END_REASON="$(<"$reason_file")"
     fi
-    rm -f "$reason_file"
+    if [[ -s "$action_file" ]]; then
+        PENDING_ACTION="$(<"$action_file")"
+    fi
+    rm -f "$reason_file" "$action_file"
     LAST_MPV_RC=$mpv_rc
 
-    if (( mpv_rc == 0 )); then
-        if [[ "$LAST_END_REASON" != "next" && "$LAST_END_REASON" != "prev" ]]; then
+    if [[ "$LAST_END_REASON" == "jump" && -n "$PENDING_ACTION" ]]; then
+        update_history "$song_title" "$song_url"
+    elif (( mpv_rc == 0 )); then
+        if [[ "$LAST_END_REASON" != "next" && "$LAST_END_REASON" != "prev" && "$LAST_END_REASON" != "jump" ]]; then
             add_to_favourites "$song_title" "$song_url" || true
         fi
         update_history "$song_title" "$song_url"
@@ -643,6 +680,73 @@ shuffle_arrays() {
     done
 }
 
+play_playlist_by_name() {
+    local pl_name=$1
+    local start_idx=${2:-0}
+    local do_shuffle=${3:-0}
+    local pl_dir
+    pl_dir="$(get_playlists_dir)"
+    local pl_file="$pl_dir/$pl_name.csv"
+    if [[ ! -f "$pl_file" ]]; then
+        printf "Playlist '%s' not found.\n" "$pl_name"
+        return 1
+    fi
+    local -a p_titles=()
+    local -a p_urls=()
+    local id title url
+    while IFS=';' read -r id title url || [[ -n "$id$title$url" ]]; do
+        if [[ -n "$title" && -n "$url" ]]; then
+            p_titles+=("$title")
+            p_urls+=("$url")
+        fi
+    done < "$pl_file"
+    if [[ "${#p_titles[@]}" -eq 0 ]]; then
+        printf "Playlist '%s' is empty.\n" "$pl_name"
+        return 1
+    fi
+    if (( do_shuffle )); then
+        local -a shuf_t=()
+        local -a shuf_u=()
+        shuffle_arrays p_titles p_urls shuf_t shuf_u
+        autoplay_playlist "$pl_name (shuffled)" shuf_t shuf_u 0 1
+    else
+        autoplay_playlist "$pl_name" p_titles p_urls "$start_idx" 1
+    fi
+}
+
+dispatch_pending_action() {
+    while [[ -n "$PENDING_ACTION" ]]; do
+        local action="$PENDING_ACTION"
+        PENDING_ACTION=""
+        local kind rest
+        kind="${action%%$'\t'*}"
+        rest="${action#*$'\t'}"
+        case "$kind" in
+            track)
+                local t u
+                t="${rest%%$'\t'*}"
+                u="${rest#*$'\t'}"
+                if [[ -n "$t" && -n "$u" ]]; then
+                    autoplay_from_track "$t" "$u"
+                fi
+                ;;
+            playlist)
+                local pl_name rem start_idx do_shuffle
+                pl_name="${rest%%$'\t'*}"
+                rem="${rest#*$'\t'}"
+                start_idx="${rem%%$'\t'*}"
+                do_shuffle="${rem#*$'\t'}"
+                play_playlist_by_name "$pl_name" "${start_idx:-0}" "${do_shuffle:-0}"
+                ;;
+            cmd)
+                if [[ -n "$rest" && "$rest" != "!menu" ]]; then
+                    process_search_input "$rest"
+                fi
+                ;;
+        esac
+    done
+}
+
 autoplay_playlist() {
     local pl_name=$1
     local -n _pl_titles_ref=$2
@@ -688,15 +792,25 @@ autoplay_playlist() {
         last_url="$cur_url"
         autoplay_mark_seen "$cur_title" "$cur_url"
 
+        local play_ctx=""
         if (( is_playlist && pos < pl_len )); then
+            play_ctx="Playlist '${pl_name}' ($((pos + 1))/${pl_len})"
             printf "[Autoplay] Playlist '%s' (%d/%d): %s\n" "$pl_name" "$((pos + 1))" "$pl_len" "$cur_title"
         elif (( pos > 0 || is_playlist )); then
+            play_ctx="YouTube Autoplay"
             printf "[Autoplay] Up next from YouTube: %s\n" "$cur_title"
         fi
 
-        play_url "$cur_title" "$cur_url"
+        play_url "$cur_title" "$cur_url" "$play_ctx"
 
-        if [[ "$LAST_END_REASON" == "quit" || "$LAST_END_REASON" == "stop" ]] || (( LAST_MPV_RC == 4 || LAST_MPV_RC == 130 )); then
+        if [[ "$LAST_END_REASON" == "jump" && -n "$PENDING_ACTION" ]]; then
+            if (( ${IN_DISPATCH_LOOP:-0} )); then
+                return
+            fi
+            local IN_DISPATCH_LOOP=1
+            dispatch_pending_action
+            return
+        elif [[ "$LAST_END_REASON" == "quit" || "$LAST_END_REASON" == "stop" ]] || (( LAST_MPV_RC == 4 || LAST_MPV_RC == 130 )); then
             echo "Autoplay stopped."
             return
         elif [[ "$LAST_END_REASON" == "prev" ]]; then
@@ -1191,49 +1305,44 @@ handle_user
 
 echo "Welcome to tommyfi"
 
-search_song() {
-      read -r -p "enter the song warrior (or !yt <song>, !pl [name], !shuffle, !eq [name], !history, !add, !delete): " song
+process_search_input() {
+      local song=$1
 
       # Online, Playlist, Shuffle, EQ, History & Admin commands
       if [[ "$song" == "!yt" ]]; then
           online_search ""
-          search_song
           return
       elif [[ "$song" == "!yt "* ]]; then
           online_search "${song#!yt }"
-          search_song
           return
       elif [[ "$song" == "!pl" ]]; then
           playlist_menu ""
-          search_song
           return
       elif [[ "$song" == "!pl "* ]]; then
           playlist_menu "${song#!pl }"
-          search_song
           return
       elif [[ "$song" == "!shuffle" ]]; then
           shuffle_favourites
-          search_song
           return
       elif [[ "$song" == "!eq" ]]; then
           eq_menu ""
-          search_song
           return
       elif [[ "$song" == "!eq "* ]]; then
           eq_menu "${song#!eq }"
-          search_song
           return
       elif [[ "$song" == "!history" ]]; then
           show_history
-          search_song
           return
       elif [[ "$song" == "!add" ]]; then
           add_song
-          search_song
           return
       elif [[ "$song" == "!delete" ]]; then
           delete_song
-          search_song
+          return
+      fi
+
+      if [[ "$song" == "log" ]]; then
+          handle_user
           return
       fi
       
@@ -1243,8 +1352,6 @@ search_song() {
          norm=$(tr '[:upper:]' '[:lower:]' <<<"$b" | tr -cd '[:alnum:]')
          if [[ -n "$query" && "$norm" == *"$query"* ]]; then
              printf "%s\n" "$b"
-         elif [[ "$song" == "log" ]]; then
-             handle_user
          fi 
       done )
 
@@ -1254,10 +1361,6 @@ search_song() {
          if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
              online_search "$song"
          fi
-         search_song
-     elif [[ "$song" == "log" ]]; then
-             handle_user
-      
       else
          printf "related songs:\n"
          i=1
@@ -1278,7 +1381,13 @@ search_song() {
             echo "welcome warrior! ! !"
          fi
       fi
-      search_song
+}
+
+search_song() {
+      while true; do
+          read -r -p "enter the song warrior (or !yt <song>, !pl [name], !shuffle, !eq [name], !history, !add, !delete): " song
+          process_search_input "$song"
+      done
 }
 
 search_song

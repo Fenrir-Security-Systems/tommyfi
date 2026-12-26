@@ -206,9 +206,14 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
-# tommyfi runtime caches & built CUDA binary
+# tommyfi runtime caches & built binaries
 tommyfi_data/stems/
 tommyfi_data/playlists/
+tommyfi_data/beats/
+tommyfi_data/mixes/
 tommyfi_data/*.eq
 tommyfi_data/*.history
+tommyfi_data/*.recs.json
 spatial/tommyfi_spatial
+beats/tommyfi_beats
+mixer/tommyfi_mixer

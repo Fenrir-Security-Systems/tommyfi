@@ -36,9 +36,23 @@ import thumbnail_ascii
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SPATIAL_BIN = os.path.join(SCRIPT_DIR, "spatial", "tommyfi_spatial")
+BEATS_BIN = os.path.join(SCRIPT_DIR, "beats", "tommyfi_beats")
+BEATS_SAVE_DIR = os.path.join(SCRIPT_DIR, "tommyfi_data", "beats")
+
+BEAT_KITS = (
+    "trap_808",
+    "acid_303",
+    "psy_goa",
+    "boom_bap",
+    "dnb_roller",
+    "house_4x4",
+    "indian_fusion",
+)
 
 STEM_LABELS = ("Vocals", "Drums", "Bass", "Guitar", "Piano", "Other")
 STEM_GLYPHS = ("V", "D", "B", "G", "K", "O")
+BEAT_GLYPH = "@"
+BEAT_COLOR = "\x1b[1;38;2;255;95;220m"
 STEM_COLORS = (
     "\x1b[1;38;2;255;120;180m",  # Vocals: rose
     "\x1b[1;38;2;255;200;80m",   # Drums: amber
@@ -142,7 +156,23 @@ class SpatialStageUI:
                     ("other", -75.0, 10.0, 1.8, 0.96),
                 )
             ],
+            "beat": {"active": False, "az": 0.0, "dist": 1.25, "gain": 0.90, "muted": False},
         }
+        # Live piped beat state
+        self._beat_proc: Optional[subprocess.Popen] = None
+        self._beat_fifo = ""
+        self._beat_fifo_seq = 0
+        self._beat_name = ""
+        self._beat_bpm = 140
+        self._beat_playing = False
+        self._beat_flt = 0.0
+        self._beat_modal = False
+        self._beat_choices: list[tuple[str, str, str]] = []  # (kind, label, payload)
+        self._beat_sel = 0
+        self._beat_scroll = 0
+        self._beat_status = ""
+        self._beat_status_until = 0.0
+
         self.sel = 0
         self.preset_idx = PRESETS.index(args.preset) if args.preset in PRESETS else 0
         self.viz_enabled = not args.no_viz
@@ -221,6 +251,12 @@ class SpatialStageUI:
         threading.Thread(target=worker, daemon=True).start()
 
     def _run_separator_thread(self) -> None:
+        if getattr(self.args, "stems_dir", None) and os.path.isdir(self.args.stems_dir):
+            self._stems_dir = self.args.stems_dir
+            self._sep_pct = 100
+            self._sep_done = True
+            self._dirty = True
+            return
         cached = stem_separate.get_cached_stems_dir(self.args.url)
         if cached and not self.args.force_separate:
             self._stems_dir = cached
@@ -334,7 +370,161 @@ class SpatialStageUI:
         threading.Thread(target=read_telemetry, daemon=True).start()
         return True
 
+    def _stop_beat(self, close_spatial: bool = True) -> None:
+        if close_spatial and self._spatial_proc is not None:
+            self._send_cmd("BEAT_CLOSE")
+        if self._beat_proc is not None:
+            try:
+                if self._beat_proc.stdin is not None:
+                    self._beat_proc.stdin.write(b"QUIT\n")
+                    self._beat_proc.stdin.flush()
+                    self._beat_proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self._beat_proc.terminate()
+                self._beat_proc.wait(timeout=0.5)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    self._beat_proc.kill()
+                except OSError:
+                    pass
+            self._beat_proc = None
+        if self._beat_fifo:
+            try:
+                os.remove(self._beat_fifo)
+            except OSError:
+                pass
+            self._beat_fifo = ""
+        self._beat_name = ""
+        self._beat_playing = False
+        self._beat_flt = 0.0
+        with self._lock:
+            self.state["beat"] = {"active": False, "az": 0.0, "dist": 1.25, "gain": 0.90, "muted": False}
+        self._dirty = True
+
+    def _send_beat_cmd(self, cmd: str) -> None:
+        proc = self._beat_proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            return
+        try:
+            proc.stdin.write((cmd + "\n").encode("utf-8"))
+            proc.stdin.flush()
+        except OSError:
+            pass
+
+    def _list_beat_choices(self) -> list[tuple[str, str, str]]:
+        choices: list[tuple[str, str, str]] = []
+        if self._beat_name:
+            choices.append(("stop", "Stop / Clear Live Beat", ""))
+        if os.path.isdir(BEATS_SAVE_DIR):
+            for fn in sorted(os.listdir(BEATS_SAVE_DIR)):
+                if fn.endswith(".json"):
+                    choices.append(("json", f"{fn[:-5]}  [SAVED]", os.path.join(BEATS_SAVE_DIR, fn)))
+        for kit in BEAT_KITS:
+            choices.append(("kit", f"{kit}  [KIT]", kit))
+        return choices
+
+    def _set_beat_status(self, msg: str, dur: float = 3.0) -> None:
+        self._beat_status = msg
+        self._beat_status_until = time.monotonic() + dur
+        self._dirty = True
+
+    def _load_beat_choice(self, kind: str, label: str, payload: str) -> None:
+        if kind == "stop":
+            self._stop_beat(close_spatial=True)
+            self._set_beat_status("Live beat stopped")
+            return
+        if not os.path.isfile(BEATS_BIN):
+            self._set_beat_status("Beat engine missing (run: make -C beats)")
+            return
+        if self._spatial_proc is None:
+            return
+
+        # Tear down previous beat pipe cleanly
+        self._stop_beat(close_spatial=True)
+
+        self._beat_fifo_seq += 1
+        fifo_path = f"/tmp/tommyfi_beat_{os.getpid()}_{self._beat_fifo_seq}.fifo"
+        try:
+            os.mkfifo(fifo_path, 0o600)
+        except OSError as exc:
+            self._set_beat_status(f"FIFO error: {exc}")
+            return
+
+        # Open read end non-blockingly in spatializer FIRST so write end won't block!
+        self._send_cmd(f"BEAT_OPEN {fifo_path}")
+        time.sleep(0.06)
+
+        init_kit = payload if kind == "kit" else "empty"
+        json_data = None
+        if kind == "json":
+            try:
+                with open(payload, "r", encoding="utf-8") as f:
+                    json_data = json.load(f)
+            except Exception as exc:
+                self._set_beat_status(f"Bad beat JSON: {exc}")
+                try:
+                    os.remove(fifo_path)
+                except OSError:
+                    pass
+                return
+
+        try:
+            fifo_w = open(fifo_path, "wb", buffering=0)
+            proc = subprocess.Popen(
+                [BEATS_BIN, "--kit", init_kit, "--autoplay"],
+                stdin=subprocess.PIPE,
+                stdout=fifo_w,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            fifo_w.close()
+        except OSError as exc:
+            self._set_beat_status(f"Failed to start beat: {exc}")
+            try:
+                os.remove(fifo_path)
+            except OSError:
+                pass
+            return
+
+        self._beat_proc = proc
+        self._beat_fifo = fifo_path
+        self._beat_name = label.split("  [", 1)[0]
+        self._beat_playing = True
+        self._beat_flt = 0.0
+
+        # Replay saved JSON pattern straight into tommyfi_beats stdin!
+        if json_data is not None:
+            for k, cmd in (
+                ("bpm", "BPM"), ("swing", "SWING"), ("mvol", "MVOL"),
+                ("mdrv", "MDRV"), ("rev", "REV"), ("dly", "DLY"), ("dly_div", "DLY_DIV"),
+            ):
+                if k in json_data:
+                    self._send_beat_cmd(f"{cmd} {json_data[k]}")
+            self._beat_bpm = int(round(float(json_data.get("bpm", 124))))
+            for ti, tr in enumerate(json_data.get("tracks", [])[:8]):
+                if "snd" in tr:
+                    self._send_beat_cmd(f"SOUND {ti} {tr['snd']}")
+                for pk in ("vol", "pan", "pitch", "decay", "drive", "tone", "rev", "dly"):
+                    if pk in tr:
+                        self._send_beat_cmd(f"TR {ti} {pk} {tr[pk]}")
+                for si, st_item in enumerate(tr.get("steps", [])[:16]):
+                    if isinstance(st_item, list) and len(st_item) >= 3:
+                        self._send_beat_cmd(f"STEP {ti} {si} {int(st_item[0])} {int(st_item[1])} {int(st_item[2])}")
+        else:
+            default_bpms = {
+                "trap_808": 140, "acid_303": 128, "psy_goa": 138,
+                "boom_bap": 92, "dnb_roller": 174, "house_4x4": 124, "indian_fusion": 110,
+            }
+            self._beat_bpm = default_bpms.get(payload, 128)
+
+        with self._lock:
+            self.state["beat"] = {"active": True, "az": 0.0, "dist": 1.25, "gain": 0.90, "muted": False}
+        self._set_beat_status(f"3D Beat ON: {self._beat_name} ({self._beat_bpm} BPM) — press [d] to swap drums!")
+
     def _stop_procs(self) -> None:
+        self._stop_beat(close_spatial=False)
         if self._sep_proc is not None and self._sep_proc.poll() is None:
             try:
                 self._sep_proc.terminate()
@@ -488,6 +678,31 @@ class SpatialStageUI:
             grid[y][x] = glyph
             color_grid[y][x] = col
 
+        # Plot live piped 7th 3D source: BEAT (@)
+        beat = st.get("beat") or {}
+        if beat.get("active"):
+            az = math.radians(float(beat.get("az", 0.0)))
+            dist = max(0.6, min(3.2, float(beat.get("dist", 1.25))))
+            r_norm = min(0.95, 0.25 + (dist - 0.6) / 2.6 * 0.70)
+            x = max(1, min(width - 2, int(round(cx + math.sin(az) * rx * r_norm))))
+            y = max(1, min(height - 2, int(round(cy - math.cos(az) * ry * r_norm))))
+            if (x, y) in occupied:
+                for dx in (2, -2, 3, -3, 1, -1):
+                    nx = max(1, min(width - 2, x + dx))
+                    if (nx, y) not in occupied:
+                        x = nx
+                        break
+            occupied.add((x, y))
+            b_muted = bool(beat.get("muted", False)) or (solo >= 0 and solo != 6)
+            if self.sel == 6:
+                bcol = self._c("\x1b[1;30;48;2;255;130;230m")
+            elif b_muted:
+                bcol = self._c("\x1b[2;37m")
+            else:
+                bcol = self._c(BEAT_COLOR)
+            grid[y][x] = BEAT_GLYPH
+            color_grid[y][x] = bcol
+
         rst = self._c("\x1b[0m")
         lines = []
         for y in range(height):
@@ -539,7 +754,7 @@ class SpatialStageUI:
             radar_top = main_start + max(0, (main_h - len(radar_lines)) // 2)
 
             solo = st.get("solo", -1)
-            right_lines = [f"{cy}Stems  (m=Mute  s=Solo){rst}"]
+            right_lines = [f"{cy}Stems + Live Beat (m=Mute s=Solo){rst}"]
             for idx, sm in enumerate(st.get("stems", [])[:6]):
                 az = float(sm.get("az", 0.0))
                 dist = float(sm.get("dist", 1.4))
@@ -553,9 +768,29 @@ class SpatialStageUI:
                     right_lines.append(f"{dim}{txt}{rst}")
                 else:
                     right_lines.append(f"{self._c(STEM_COLORS[idx])}{txt}{rst}")
+            # 7th row: Live Piped Beat!
+            beat = st.get("beat") or {}
+            b_act = bool(beat.get("active"))
+            if b_act:
+                baz = float(beat.get("az", 0.0))
+                bdist = float(beat.get("dist", 1.25))
+                bgain = int(round(float(beat.get("gain", 0.90)) * 100))
+                bm = bool(beat.get("muted", False))
+                bflag = "S" if solo == 6 else ("M" if bm else ("P" if not self._beat_playing else " "))
+                btxt = f"{'▸' if self.sel == 6 else ' '} [{BEAT_GLYPH}] Beat   {baz:+4.0f}° {bdist:.1f}m {bgain:3d}% {bflag}"
+            else:
+                btxt = f"{'▸' if self.sel == 6 else ' '} [{BEAT_GLYPH}] Beat   [press b to load]"
+            if self.sel == 6:
+                right_lines.append(f"{sel_bg}{btxt}{rst}")
+            elif b_act and not (bool(beat.get("muted")) or (solo >= 0 and solo != 6)):
+                right_lines.append(f"{self._c(BEAT_COLOR)}{btxt}{rst}")
+            else:
+                right_lines.append(f"{dim}{btxt}{rst}")
+
             right_lines.append("")
             right_lines.append(f"{wh}Preset:{rst} {cy}{st.get('preset','studio')}{rst}   {wh}Room:{rst} {int(round(st.get('room',0.2)*100))}%")
-            right_lines.append(f"{wh}Orbit:{rst}  {acc_b + 'ON' + rst if st.get('orbit') else dim + 'OFF' + rst}")
+            beat_info = f"{self._beat_name} {self._beat_bpm}BPM" if b_act else "none"
+            right_lines.append(f"{wh}Orbit:{rst}  {acc_b + 'ON' + rst if st.get('orbit') else dim + 'OFF' + rst}   {wh}Beat:{rst} {cy}{truncate_width(beat_info, 16)}{rst}")
             right_top = main_start + max(0, (main_h - len(right_lines)) // 2)
 
             for r in range(main_start, main_end + 1):
@@ -621,15 +856,79 @@ class SpatialStageUI:
             prog = truncate_width(f"{left}{pct:3d}% {vol:3d}%", cols)
         buf.append(f"\x1b[{f_prog};1H\x1b[2K{wh}{prog}{rst}")
 
-        k1 = " [↑/↓] Stem  [←/→] Rotate  [w/e] Dist  [+/-] Gain  [m] Mute  [s] Solo  [p] Preset"
-        k2 = " [r/R] Room  [o] Orbit  [Space] Pause  [[/]] Seek  [9/0] Vol  [v] Viz  [q] Back"
+        k1 = " [↑/↓] Stem/Beat  [←/→] Rotate  [w/e] Dist  [+/-] Gain  [m] Mute  [s] Solo  [o] Orbit"
+        if self._beat_status and time.monotonic() < self._beat_status_until:
+            k2 = f" {self._beat_status}"
+            k2_style = acc_b
+        else:
+            k2 = " [b] Load Beat  [d] Swap Drums  [t] Beat Play  [{/}] BPM  [f/F] Filter  [p] Preset  [q] Back"
+            k2_style = dim
         buf.append(f"\x1b[{f_k1};1H\x1b[2K{dim}{truncate_width(k1, cols)}{rst}")
-        buf.append(f"\x1b[{f_k2};1H\x1b[2K{dim}{truncate_width(k2, cols)}{rst}")
+        buf.append(f"\x1b[{f_k2};1H\x1b[2K{k2_style}{truncate_width(k2, cols)}{rst}")
+
+        if self._beat_modal:
+            self._render_beat_modal(buf, rows, cols)
 
         self._write("".join(buf).encode("utf-8"))
         self._dirty = False
 
+    def _render_beat_modal(self, buf: list[str], rows: int, cols: int) -> None:
+        rst = self._c("\x1b[0m")
+        bdr = self._c(BEAT_COLOR)
+        mbg = self._c("\x1b[48;2;20;22;34m")
+        sel_s = self._c("\x1b[1;97;48;2;68;34;76m")
+        dim = self._c("\x1b[2;37m")
+        mw = min(56, max(32, cols - 6))
+        mh = min(15, max(8, rows - 5))
+        x0 = max(1, (cols - mw) // 2 + 1)
+        y0 = max(1, (rows - mh) // 2 + 1)
+        items = self._beat_choices
+        lh = mh - 3
+        if self._beat_sel < self._beat_scroll:
+            self._beat_scroll = self._beat_sel
+        elif self._beat_sel >= self._beat_scroll + lh:
+            self._beat_scroll = self._beat_sel - lh + 1
+
+        buf.append(f"\x1b[{y0};{x0}H{mbg}{bdr}╭{'─' * (mw - 2)}╮{rst}")
+        buf.append(f"\x1b[{y0};{x0 + 2}H{mbg}{bdr} Load Beat into 3D Stage {rst}")
+        for i in range(lh):
+            ry = y0 + 1 + i
+            buf.append(f"\x1b[{ry};{x0}H{mbg}{bdr}│{' ' * (mw - 2)}│{rst}")
+            idx = self._beat_scroll + i
+            if idx < len(items):
+                _, lbl, _ = items[idx]
+                txt = truncate_width(f" {'▸ ' if idx == self._beat_sel else '  '}{lbl}", mw - 4).ljust(mw - 4)
+                st_s = sel_s if idx == self._beat_sel else mbg
+                buf.append(f"\x1b[{ry};{x0 + 2}H{st_s}{txt}{rst}")
+        fy = y0 + mh - 2
+        buf.append(f"\x1b[{fy};{x0}H{mbg}{bdr}│{' ' * (mw - 2)}│{rst}")
+        buf.append(f"\x1b[{fy};{x0 + 2}H{mbg}{dim}{truncate_width('[↑/↓] Pick  [Enter] Load Live  [Esc/b] Close', mw - 4)}{rst}")
+        buf.append(f"\x1b[{y0 + mh - 1};{x0}H{mbg}{bdr}╰{'─' * (mw - 2)}╯{rst}")
+
     def _handle_key(self, key: str) -> None:
+        if self._beat_modal:
+            if key in ("ESC", "q", "Q", "b", "B"):
+                self._beat_modal = False
+                self._write(b"\x1b[0m\x1b[2J")
+                self._dirty = True
+                return
+            if key == "UP" and self._beat_choices:
+                self._beat_sel = (self._beat_sel - 1) % len(self._beat_choices)
+                self._dirty = True
+                return
+            if key == "DOWN" and self._beat_choices:
+                self._beat_sel = (self._beat_sel + 1) % len(self._beat_choices)
+                self._dirty = True
+                return
+            if key in ("\r", "\n") and self._beat_choices:
+                k, lbl, pay = self._beat_choices[self._beat_sel]
+                self._beat_modal = False
+                self._write(b"\x1b[0m\x1b[2J")
+                self._load_beat_choice(k, lbl, pay)
+                self._dirty = True
+                return
+            return
+
         if key in ("\x03", "q", "Q", "ESC"):
             self.running = False
             return
@@ -639,28 +938,100 @@ class SpatialStageUI:
         with self._lock:
             st = self.state
             stems = st.get("stems", [])
+            beat = st.get("beat") or {"active": False, "az": 0.0, "dist": 1.25, "gain": 0.90, "muted": False}
             sm = stems[self.sel] if 0 <= self.sel < len(stems) else None
+            is_beat = (self.sel == 6)
 
-        if key == "UP":
-            self.sel = (self.sel - 1) % 6
+        if key in ("b", "B"):
+            self._beat_choices = self._list_beat_choices()
+            self._beat_sel = 0
+            self._beat_scroll = 0
+            self._beat_modal = True
+            self._dirty = True
+        elif key in ("d", "D"):
+            # Instant DJ Drum-Swap: mute song drums <-> unmute live beat!
+            if not beat.get("active"):
+                self._beat_choices = self._list_beat_choices()
+                if self._beat_choices:
+                    first_k, first_l, first_p = self._beat_choices[0]
+                    self._load_beat_choice(first_k, first_l, first_p)
+                self._send_cmd("MUTE 1 1")
+                self._set_beat_status("DRUM SWAP: song drums MUTED · live beat ON!")
+            else:
+                drums_muted = bool(stems[1].get("muted")) if len(stems) > 1 else False
+                if drums_muted:
+                    self._send_cmd("MUTE 1 0")
+                    self._send_cmd("MUTE 6 1")
+                    self._set_beat_status("DRUM SWAP: back to original song drums")
+                else:
+                    self._send_cmd("MUTE 1 1")
+                    self._send_cmd("MUTE 6 0")
+                    self._set_beat_status("DRUM SWAP: song drums MUTED · live beat ON!")
+        elif key in ("t", "T") and self._beat_proc is not None:
+            self._beat_playing = not self._beat_playing
+            self._send_beat_cmd("TOGGLE")
+            self._set_beat_status(f"Beat {'PLAYING' if self._beat_playing else 'PAUSED'}")
+        elif key == "{" and self._beat_proc is not None:
+            self._beat_bpm = max(50, self._beat_bpm - 2)
+            self._send_beat_cmd(f"BPM {self._beat_bpm}")
+            self._set_beat_status(f"Beat BPM: {self._beat_bpm}")
+        elif key == "}" and self._beat_proc is not None:
+            self._beat_bpm = min(200, self._beat_bpm + 2)
+            self._send_beat_cmd(f"BPM {self._beat_bpm}")
+            self._set_beat_status(f"Beat BPM: {self._beat_bpm}")
+        elif key == "f" and self._beat_proc is not None:
+            self._beat_flt = max(-1.0, round(self._beat_flt - 0.12, 2))
+            self._send_beat_cmd(f"MFLT {self._beat_flt}")
+            self._set_beat_status(f"Beat DJ Filter: {int(self._beat_flt * 100):+d}%")
+        elif key == "F" and self._beat_proc is not None:
+            self._beat_flt = min(1.0, round(self._beat_flt + 0.12, 2))
+            self._send_beat_cmd(f"MFLT {self._beat_flt}")
+            self._set_beat_status(f"Beat DJ Filter: {int(self._beat_flt * 100):+d}%")
+        elif key == "g" and self._beat_proc is not None:
+            self._beat_flt = 0.0
+            self._send_beat_cmd("MFLT 0.0")
+            self._set_beat_status("Beat DJ Filter: OFF")
+        elif key == "UP":
+            self.sel = (self.sel - 1) % 7
             self._dirty = True
         elif key == "DOWN":
-            self.sel = (self.sel + 1) % 6
+            self.sel = (self.sel + 1) % 7
             self._dirty = True
-        elif key == "LEFT" and sm is not None:
-            self._send_cmd(f"POS {self.sel} {float(sm['az']) - 10.0:.1f} {float(sm['dist']):.2f} {float(sm['elev']):.1f}")
-        elif key == "RIGHT" and sm is not None:
-            self._send_cmd(f"POS {self.sel} {float(sm['az']) + 10.0:.1f} {float(sm['dist']):.2f} {float(sm['elev']):.1f}")
-        elif key == "w" and sm is not None:
-            self._send_cmd(f"POS {self.sel} {float(sm['az']):.1f} {max(0.6, float(sm['dist']) - 0.25):.2f} {float(sm['elev']):.1f}")
-        elif key == "e" and sm is not None:
-            self._send_cmd(f"POS {self.sel} {float(sm['az']):.1f} {min(4.0, float(sm['dist']) + 0.25):.2f} {float(sm['elev']):.1f}")
-        elif key in ("+", "=") and sm is not None:
-            self._send_cmd(f"GAIN {self.sel} {min(2.0, float(sm['gain']) + 0.1):.2f}")
-        elif key in ("-", "_") and sm is not None:
-            self._send_cmd(f"GAIN {self.sel} {max(0.0, float(sm['gain']) - 0.1):.2f}")
-        elif key in ("m", "M") and sm is not None:
-            self._send_cmd(f"MUTE {self.sel} {0 if sm.get('muted') else 1}")
+        elif key == "LEFT":
+            if is_beat and beat.get("active"):
+                self._send_cmd(f"POS 6 {float(beat['az']) - 10.0:.1f} {float(beat['dist']):.2f}")
+            elif sm is not None:
+                self._send_cmd(f"POS {self.sel} {float(sm['az']) - 10.0:.1f} {float(sm['dist']):.2f} {float(sm['elev']):.1f}")
+        elif key == "RIGHT":
+            if is_beat and beat.get("active"):
+                self._send_cmd(f"POS 6 {float(beat['az']) + 10.0:.1f} {float(beat['dist']):.2f}")
+            elif sm is not None:
+                self._send_cmd(f"POS {self.sel} {float(sm['az']) + 10.0:.1f} {float(sm['dist']):.2f} {float(sm['elev']):.1f}")
+        elif key == "w":
+            if is_beat and beat.get("active"):
+                self._send_cmd(f"POS 6 {float(beat['az']):.1f} {max(0.6, float(beat['dist']) - 0.25):.2f}")
+            elif sm is not None:
+                self._send_cmd(f"POS {self.sel} {float(sm['az']):.1f} {max(0.6, float(sm['dist']) - 0.25):.2f} {float(sm['elev']):.1f}")
+        elif key == "e":
+            if is_beat and beat.get("active"):
+                self._send_cmd(f"POS 6 {float(beat['az']):.1f} {min(4.0, float(beat['dist']) + 0.25):.2f}")
+            elif sm is not None:
+                self._send_cmd(f"POS {self.sel} {float(sm['az']):.1f} {min(4.0, float(sm['dist']) + 0.25):.2f} {float(sm['elev']):.1f}")
+        elif key in ("+", "="):
+            if is_beat and beat.get("active"):
+                self._send_cmd(f"GAIN 6 {min(2.0, float(beat['gain']) + 0.1):.2f}")
+            elif sm is not None:
+                self._send_cmd(f"GAIN {self.sel} {min(2.0, float(sm['gain']) + 0.1):.2f}")
+        elif key in ("-", "_"):
+            if is_beat and beat.get("active"):
+                self._send_cmd(f"GAIN 6 {max(0.0, float(beat['gain']) - 0.1):.2f}")
+            elif sm is not None:
+                self._send_cmd(f"GAIN {self.sel} {max(0.0, float(sm['gain']) - 0.1):.2f}")
+        elif key in ("m", "M"):
+            if is_beat and beat.get("active"):
+                self._send_cmd(f"MUTE 6 {0 if beat.get('muted') else 1}")
+            elif sm is not None:
+                self._send_cmd(f"MUTE {self.sel} {0 if sm.get('muted') else 1}")
         elif key in ("s", "S"):
             cur_solo = int(st.get("solo", -1))
             self._send_cmd(f"SOLO {-1 if cur_solo == self.sel else self.sel}")
@@ -769,6 +1140,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--title", required=True)
     p.add_argument("--url", required=True)
     p.add_argument("--preset", choices=PRESETS, default="studio")
+    p.add_argument("--stems-dir", default="", help="Use an existing 6-stem directory directly")
     p.add_argument("--force-separate", action="store_true")
     p.add_argument("--no-viz", action="store_true")
     return p.parse_args()

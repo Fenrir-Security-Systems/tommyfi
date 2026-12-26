@@ -9,7 +9,17 @@ EQ_DIR="$SCRIPT_DIR/eq_profiles"
 YT_SEARCH="$SCRIPT_DIR/ytsearch.sh"
 NOWPLAYING_UI="$SCRIPT_DIR/nowplaying_ui.py"
 TOMMYFI_TUI="$SCRIPT_DIR/tommyfi_tui.py"
+BEATS_UI="$SCRIPT_DIR/beatmaker_ui.py"
+MIXER_UI="$SCRIPT_DIR/mixer_ui.py"
 
+if [[ "${1:-}" == "--mixer" ]]; then
+    shift
+    exec python3 "$MIXER_UI" "$@"
+fi
+if [[ "${1:-}" == "--beats" ]]; then
+    shift
+    exec python3 "$BEATS_UI" "$@"
+fi
 if [[ "${1:-}" != "--cli" && -t 0 && -t 1 && -f "$TOMMYFI_TUI" ]] && command -v python3 >/dev/null 2>&1; then
     exec python3 "$TOMMYFI_TUI" "$@"
 fi
@@ -1330,6 +1340,15 @@ process_search_input() {
       elif [[ "$song" == "!eq "* ]]; then
           eq_menu "${song#!eq }"
           return
+      elif [[ "$song" == "!beats" ]]; then
+          python3 "$BEATS_UI"
+          return
+      elif [[ "$song" == "!beats "* ]]; then
+          python3 "$BEATS_UI" --kit "${song#!beats }"
+          return
+      elif [[ "$song" == "!mixer" ]]; then
+          python3 "$MIXER_UI"
+          return
       elif [[ "$song" == "!history" ]]; then
           show_history
           return
@@ -1385,7 +1404,7 @@ process_search_input() {
 
 search_song() {
       while true; do
-          read -r -p "enter the song warrior (or !yt <song>, !pl [name], !shuffle, !eq [name], !history, !add, !delete): " song
+          read -r -p "enter the song warrior (or !yt <song>, !beats [kit], !mixer, !pl [name], !shuffle, !eq [name], !history, !add, !delete): " song
           process_search_input "$song"
       done
 }

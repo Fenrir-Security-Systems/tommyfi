@@ -64,12 +64,164 @@ struct StemParams {
     int muted;         // 0 or 1
 };
 
+struct BeatParams {
+    int active = 0;      // 1 when a live beat is piped/enabled
+    float az_deg = 0.0f; // -180..180
+    float dist = 1.25f;  // 0.6..6.0 m
+    float gain = 0.90f;  // 0.0..2.0
+    int muted = 0;
+};
+
 struct RuntimeParams {
     StemParams stems[NUM_STEMS];
+    BeatParams beat;
     float master_vol;
     float room_mix;
     int orbit_enabled;
-    int solo_idx;  // -1 = none
+    int solo_idx;  // -1 = none, 0..5 = stem, 6 = live beat
+};
+
+// Non-blocking stereo ring buffer for real-time piped beat audio (s16le 44.1 kHz)
+struct LiveBeatInput {
+    static constexpr size_t RING_FRAMES = SAMPLE_RATE * 2;
+    static constexpr size_t HIST_LEN = HRIR_LEN;
+    int fd = -1;
+    std::string path;
+    std::vector<float> ring_l, ring_r;
+    size_t rpos = 0, wpos = 0, count = 0;
+    float hist_l[HIST_LEN] = {};
+    float hist_r[HIST_LEN] = {};
+    int hist_pos = 0;
+    std::vector<uint8_t> byte_rem;
+
+    LiveBeatInput() : ring_l(RING_FRAMES, 0.0f), ring_r(RING_FRAMES, 0.0f) {}
+
+    void close_pipe() {
+#ifndef _WIN32
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+#endif
+        path.clear();
+        rpos = wpos = count = 0;
+        byte_rem.clear();
+        std::fill(std::begin(hist_l), std::end(hist_l), 0.0f);
+        std::fill(std::begin(hist_r), std::end(hist_r), 0.0f);
+        hist_pos = 0;
+    }
+
+    bool open_pipe(const std::string& p) {
+        close_pipe();
+#ifndef _WIN32
+        fd = open(p.c_str(), O_RDONLY | O_NONBLOCK);
+        if (fd < 0) return false;
+        path = p;
+        return true;
+#else
+        (void)p;
+        return false;
+#endif
+    }
+
+    void drain_pipe() {
+#ifndef _WIN32
+        if (fd < 0) return;
+        uint8_t tmp[8192];
+        while (count + 512 < RING_FRAMES) {
+            size_t space_bytes = (RING_FRAMES - count) * 4;
+            size_t to_read = std::min(sizeof(tmp), space_bytes);
+            ssize_t n = read(fd, tmp, to_read);
+            if (n <= 0) break;
+            size_t total = byte_rem.size() + static_cast<size_t>(n);
+            std::vector<uint8_t> merged;
+            const uint8_t* src = tmp;
+            size_t avail = static_cast<size_t>(n);
+            if (!byte_rem.empty()) {
+                merged = byte_rem;
+                merged.insert(merged.end(), tmp, tmp + n);
+                src = merged.data();
+                avail = total;
+                byte_rem.clear();
+            }
+            size_t frames = avail / 4;
+            size_t rem = avail % 4;
+            for (size_t i = 0; i < frames; ++i) {
+                int16_t sl, sr;
+                std::memcpy(&sl, src + i * 4, 2);
+                std::memcpy(&sr, src + i * 4 + 2, 2);
+                ring_l[wpos] = sl * (1.0f / 32768.0f);
+                ring_r[wpos] = sr * (1.0f / 32768.0f);
+                wpos = (wpos + 1) % RING_FRAMES;
+                count++;
+            }
+            if (rem > 0) {
+                byte_rem.assign(src + frames * 4, src + avail);
+            }
+        }
+#endif
+    }
+
+    inline void pop_stereo(float& l, float& r) {
+        if (count > 0) {
+            l = ring_l[rpos];
+            r = ring_r[rpos];
+            rpos = (rpos + 1) % RING_FRAMES;
+            count--;
+        } else {
+            l = 0.0f;
+            r = 0.0f;
+        }
+    }
+
+    // Spatialize one stereo frame with exact same 72x128 HRTF lookup table!
+    void process_frame_hrtf(
+        const std::vector<float>& hrir_l,
+        const std::vector<float>& hrir_r,
+        float az_deg,
+        float dist,
+        float gain,
+        float& out_l,
+        float& out_r
+    ) {
+        float in_l = 0.0f, in_r = 0.0f;
+        pop_stereo(in_l, in_r);
+        hist_l[hist_pos] = in_l;
+        hist_r[hist_pos] = in_r;
+
+        float mono = 0.5f * (in_l + in_r);
+        float side = 0.5f * (in_l - in_r);
+        (void)mono;
+
+        float fpos = (az_deg + 180.0f) / (360.0f / NUM_AZ);
+        int az_i = static_cast<int>(std::floor(fpos)) % NUM_AZ;
+        if (az_i < 0) az_i += NUM_AZ;
+        int az_j = (az_i + 1) % NUM_AZ;
+        float frac = fpos - std::floor(fpos);
+
+        const float* hl0 = hrir_l.data() + az_i * HRIR_LEN;
+        const float* hl1 = hrir_l.data() + az_j * HRIR_LEN;
+        const float* hr0 = hrir_r.data() + az_i * HRIR_LEN;
+        const float* hr1 = hrir_r.data() + az_j * HRIR_LEN;
+
+        float acc_l = 0.0f, acc_r = 0.0f;
+        for (int t = 0; t < HRIR_LEN; ++t) {
+            int hi = (hist_pos - t + static_cast<int>(HIST_LEN)) % static_cast<int>(HIST_LEN);
+            float sm = 0.5f * (hist_l[hi] + hist_r[hi]);
+            float cl = hl0[t] + (hl1[t] - hl0[t]) * frac;
+            float cr = hr0[t] + (hr1[t] - hr0[t]) * frac;
+            acc_l += sm * cl;
+            acc_r += sm * cr;
+        }
+        hist_pos = (hist_pos + 1) % static_cast<int>(HIST_LEN);
+
+        float d_att = 1.0f / (1.0f + 0.18f * (std::max(0.6f, dist) - 1.0f));
+        // Keep crisp stereo image of the beat (subtle original side blend)
+        out_l = (acc_l + side * 0.45f) * gain * d_att;
+        out_r = (acc_r - side * 0.45f) * gain * d_att;
+    }
+
+    ~LiveBeatInput() { close_pipe(); }
 };
 
 struct KernelParams {
@@ -672,7 +824,20 @@ static void emit_status_json(
             rp.stems[s].muted ? "true" : "false"
         );
     }
-    std::fprintf(stderr, "]}\n");
+    float baz = rp.beat.az_deg;
+    if (rp.orbit_enabled && rp.beat.active) {
+        baz -= static_cast<float>(time_sec * 20.0);
+    }
+    baz = wrap_deg(baz);
+    std::fprintf(
+        stderr,
+        "],\"beat\":{\"active\":%s,\"az\":%.1f,\"dist\":%.2f,\"gain\":%.2f,\"muted\":%s}}\n",
+        rp.beat.active ? "true" : "false",
+        baz,
+        rp.beat.dist,
+        rp.beat.gain,
+        rp.beat.muted ? "true" : "false"
+    );
     std::fflush(stderr);
 }
 
@@ -707,7 +872,7 @@ static void print_usage(const char* prog) {
     std::fprintf(
         stderr,
         "Usage: %s --stems-dir <dir> [--preset studio|concert|intimate|wide|orbit] "
-        "[--out-wav <file>] [--max-sec <float>] [--quiet-status]\n",
+        "[--beat-pipe <fifo>] [--out-wav <file>] [--max-sec <float>] [--quiet-status]\n",
         prog
     );
 }
@@ -715,6 +880,7 @@ static void print_usage(const char* prog) {
 int main(int argc, char** argv) {
     std::string stems_dir;
     std::string preset_name = "studio";
+    std::string beat_pipe;
     std::string out_wav;
     float max_sec = 0.0f;
     bool quiet_status = false;
@@ -723,6 +889,7 @@ int main(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--stems-dir" && i + 1 < argc) stems_dir = argv[++i];
         else if (arg == "--preset" && i + 1 < argc) preset_name = argv[++i];
+        else if (arg == "--beat-pipe" && i + 1 < argc) beat_pipe = argv[++i];
         else if (arg == "--out-wav" && i + 1 < argc) out_wav = argv[++i];
         else if (arg == "--max-sec" && i + 1 < argc) max_sec = std::strtof(argv[++i], nullptr);
         else if (arg == "--quiet-status") quiet_status = true;
@@ -818,6 +985,13 @@ int main(int argc, char** argv) {
     apply_preset(preset_name, rp, active_preset);
     RuntimeParams prev_rp = rp;
 
+    LiveBeatInput live_beat;
+    if (!beat_pipe.empty()) {
+        if (live_beat.open_pipe(beat_pipe)) {
+            rp.beat.active = 1;
+        }
+    }
+
     StereoReverb reverb;
     bool paused = false;
     bool quit = false;
@@ -866,14 +1040,16 @@ int main(int argc, char** argv) {
                     if (iss >> o) rp.orbit_enabled = o ? 1 : 0;
                 } else if (op == "SOLO") {
                     int idx = -1;
-                    if (iss >> idx) rp.solo_idx = (idx >= 0 && idx < NUM_STEMS) ? idx : -1;
+                    if (iss >> idx) rp.solo_idx = (idx >= 0 && idx <= NUM_STEMS) ? idx : -1;
                 } else if (op == "MUTE") {
                     int idx = -1, m = 0;
                     if ((iss >> idx >> m) && idx >= 0 && idx < NUM_STEMS) rp.stems[idx].muted = m ? 1 : 0;
+                    else if (idx == NUM_STEMS) rp.beat.muted = m ? 1 : 0;
                 } else if (op == "GAIN") {
                     int idx = -1;
                     float g = 1.0f;
                     if ((iss >> idx >> g) && idx >= 0 && idx < NUM_STEMS) rp.stems[idx].gain = std::max(0.0f, std::min(2.0f, g));
+                    else if (idx == NUM_STEMS) rp.beat.gain = std::max(0.0f, std::min(2.0f, g));
                 } else if (op == "POS") {
                     int idx = -1;
                     float az = 0.0f, dist = 1.4f, elev = 0.0f;
@@ -882,7 +1058,22 @@ int main(int argc, char** argv) {
                         rp.stems[idx].az_deg = wrap_deg(az);
                         rp.stems[idx].dist = std::max(0.6f, std::min(6.0f, dist));
                         rp.stems[idx].elev_deg = std::max(-30.0f, std::min(60.0f, elev));
+                    } else if (idx == NUM_STEMS) {
+                        rp.beat.az_deg = wrap_deg(az);
+                        rp.beat.dist = std::max(0.6f, std::min(6.0f, dist));
                     }
+                } else if (op == "BEAT_OPEN") {
+                    std::string bp;
+                    std::getline(iss >> std::ws, bp);
+                    if (!bp.empty() && live_beat.open_pipe(bp)) {
+                        rp.beat.active = 1;
+                    }
+                } else if (op == "BEAT_CLOSE") {
+                    live_beat.close_pipe();
+                    rp.beat.active = 0;
+                } else if (op == "BEAT_ACTIVE") {
+                    int a = 0;
+                    if (iss >> a) rp.beat.active = a ? 1 : 0;
                 } else if (op == "PRESET") {
                     std::string pn;
                     if (iss >> pn) apply_preset(pn, rp, active_preset);
@@ -921,11 +1112,23 @@ int main(int argc, char** argv) {
 
         float rmix = rp.room_mix;
         float mvol = rp.master_vol;
+        live_beat.drain_pipe();
+        bool beat_audible = rp.beat.active && !rp.beat.muted && (rp.solo_idx < 0 || rp.solo_idx == NUM_STEMS);
+        float baz_eff = rp.beat.az_deg;
+        if (rp.orbit_enabled && rp.beat.active) {
+            baz_eff -= static_cast<float>(t_sec * 20.0);
+        }
+        baz_eff = wrap_deg(baz_eff);
+
         for (int i = 0; i < nframes; ++i) {
+            float bl = 0.0f, br = 0.0f;
+            if (rp.beat.active) {
+                live_beat.process_frame_hrtf(h_hrir_l, h_hrir_r, baz_eff, rp.beat.dist, beat_audible ? rp.beat.gain : 0.0f, bl, br);
+            }
             float wl = 0.0f, wr = 0.0f;
-            reverb.process(h_rev_l[i], h_rev_r[i], wl, wr);
-            float out_l = (h_dry_l[i] * (1.0f - rmix * 0.25f) + wl * rmix) * mvol;
-            float out_r = (h_dry_r[i] * (1.0f - rmix * 0.25f) + wr * rmix) * mvol;
+            reverb.process(h_rev_l[i] + bl * 0.16f, h_rev_r[i] + br * 0.16f, wl, wr);
+            float out_l = ((h_dry_l[i] + bl) * (1.0f - rmix * 0.25f) + wl * rmix) * mvol;
+            float out_r = ((h_dry_r[i] + br) * (1.0f - rmix * 0.25f) + wr * rmix) * mvol;
             // Smooth soft-knee limiter to prevent digital clipping
             out_l = std::tanh(out_l * 0.92f) * 0.98f;
             out_r = std::tanh(out_r * 0.92f) * 0.98f;

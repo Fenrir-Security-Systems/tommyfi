@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import json
 import os
 import random
 import re
@@ -25,7 +26,12 @@ import threading
 import time
 import tty
 import unicodedata
-from typing import Optional
+from typing import Any, Callable, Optional
+
+try:
+    import thumbnail_ascii
+except Exception:
+    thumbnail_ascii = None  # type: ignore[assignment]
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(SCRIPT_DIR, "tommyfi_data")
@@ -36,11 +42,25 @@ EQ_DIR = os.path.join(SCRIPT_DIR, "eq_profiles")
 YT_SEARCH = os.path.join(SCRIPT_DIR, "ytsearch.sh")
 SPATIAL_BIN = os.path.join(SCRIPT_DIR, "spatial", "tommyfi_spatial")
 SPATIAL_UI = os.path.join(SCRIPT_DIR, "spatial_ui.py")
+BEATS_BIN = os.path.join(SCRIPT_DIR, "beats", "tommyfi_beats")
+BEATS_UI = os.path.join(SCRIPT_DIR, "beatmaker_ui.py")
+MIXER_BIN = os.path.join(SCRIPT_DIR, "mixer", "tommyfi_mixer")
+MIXER_UI = os.path.join(SCRIPT_DIR, "mixer_ui.py")
 NOWPLAYING_UI = os.path.join(SCRIPT_DIR, "nowplaying_ui.py")
 
 EQ_FREQS = (31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
 EQ_BARS = "▁▂▃▄▅▆▇█"
-TABS = ("Search", "Favourites", "Playlists", "History", "EQ")
+TABS = ("Search", "Favourites", "Playlists", "History", "EQ", "Beats", "Mixer")
+BEAT_KITS = (
+    ("trap_808", "140 BPM", "808 sub boom, trap rolls, clap, bell & chord stab"),
+    ("acid_303", "128 BPM", "909 4x4, squelchy TB-303 ladder acid, cowbell & stab"),
+    ("psy_goa", "138 BPM", "Laser kick, rolling 16th psy bass & Indian tabla"),
+    ("boom_bap", "92 BPM", "Swung dusty lofi drums, Rhodes EP & pluck bass"),
+    ("dnb_roller", "174 BPM", "Tight breakbeat, Reese bass & crisp ride"),
+    ("house_4x4", "124 BPM", "Warm 909 house, offbeat hats, FM bass & chords"),
+    ("indian_fusion", "110 BPM", "Tabla baya/daya groove, Rhodes & 808 sub"),
+    ("empty", "124 BPM", "Clean blank grid — build from scratch"),
+)
 
 MPV_REASON_LUA = """local reason_file = mp.get_opt("tommyfi_reason")
 local override_reason = nil
@@ -71,6 +91,9 @@ end)
 """
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_SGR_MOUSE_RE = re.compile(rb"^\x1b\[<(\d+);(\d+);(\d+)([mM])")
+_MOUSE_ON = b"\x1b[?1000h\x1b[?1006h"
+_MOUSE_OFF = b"\x1b[?1006l\x1b[?1000l"
 _YT_ID_RE = (
     re.compile(r"[?&]v=([A-Za-z0-9_-]{11})"),
     re.compile(r"youtu\.be/([A-Za-z0-9_-]{11})"),
@@ -196,6 +219,64 @@ class DataStore:
     def history_file(self) -> str:
         safe = sanitize_name(self.username) or "default"
         return os.path.join(DATA_DIR, f"{safe}.history")
+
+    def recs_file(self) -> str:
+        safe = sanitize_name(self.username) or "default"
+        return os.path.join(DATA_DIR, f"{safe}.recs.json")
+
+    def load_recs(self) -> list[dict[str, Any]]:
+        path = self.recs_file()
+        if not os.path.isfile(path):
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return [
+                    x for x in data
+                    if isinstance(x, dict) and x.get("title") and x.get("url")
+                ]
+        except (OSError, ValueError):
+            pass
+        return []
+
+    def add_recs(self, seed_title: str, new_tracks: list[tuple[str, str]], max_items: int = 60) -> int:
+        """Merge newly fetched YouTube recommendations to front of user cache (deduped)."""
+        if not new_tracks:
+            return 0
+        existing = self.load_recs()
+        seen_keys: set[str] = set()
+        merged: list[dict[str, Any]] = []
+        now_ts = int(time.time())
+        added = 0
+        for t, u in new_tracks:
+            t = sanitize_text(t)
+            if not t or not u:
+                continue
+            k = autoplay_key(t, u)
+            if k in seen_keys:
+                continue
+            seen_keys.add(k)
+            merged.append({"title": t, "url": u, "seed": sanitize_text(seed_title), "ts": now_ts})
+            added += 1
+        for item in existing:
+            k = autoplay_key(str(item.get("title", "")), str(item.get("url", "")))
+            if k in seen_keys:
+                continue
+            seen_keys.add(k)
+            merged.append(item)
+            if len(merged) >= max_items:
+                break
+        merged = merged[:max_items]
+        path = self.recs_file()
+        tmp = f"{path}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(merged, f, indent=2)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+        return added
 
     def eq_state_file(self) -> str:
         safe = sanitize_name(self.username) or "default"
@@ -668,6 +749,17 @@ class TommyfiTUI:
         # modal = None or dict(kind, title, prompt, value, on_submit, step, extra)
         self.modal: Optional[dict] = None
 
+        # Retro-cyberpunk FYP carousel state
+        self.fyp_items: list[dict[str, Any]] = []
+        self.fyp_sel = 0
+        self._fyp_hitboxes: list[tuple[int, int, int, Callable[[str], None]]] = []
+        self._fyp_img_cache: dict[str, Any] = {}  # url -> PIL Image | False
+        self._fyp_art_cache: dict[tuple[str, int, int], list[str]] = {}
+        self._fyp_inflight: set[str] = set()
+        self._fyp_lock = threading.Lock()
+        self._rec_inflight: set[str] = set()
+        self._rec_fetched_seeds: set[str] = set()
+
         # Temp Lua script for nowplaying_ui.py
         self._tmp_dir = tempfile.mkdtemp(prefix="tommyfi_tui_")
         self._lua_path = os.path.join(self._tmp_dir, "reason.lua")
@@ -716,7 +808,17 @@ class TommyfiTUI:
                 if i + 1 >= len(buf):
                     break
                 nxt = buf[i + 1]
-                if nxt in (ord("["), ord("O")):
+                if nxt == ord("["):
+                    if i + 2 < len(buf) and buf[i + 2] == ord("<"):
+                        m = _SGR_MOUSE_RE.match(buf[i:])
+                        if m:
+                            btn, col, row = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                            kind = "press" if m.group(4) == b"M" else "release"
+                            keys.append(f"MOUSE:{btn}:{col}:{row}:{kind}")
+                            i += m.end()
+                            continue
+                        if len(buf) - i < 24 and b"M" not in buf[i:] and b"m" not in buf[i:]:
+                            break
                     if i + 2 >= len(buf):
                         break
                     code = buf[i + 2]
@@ -734,6 +836,20 @@ class TommyfiTUI:
                         keys.append("PGUP" if code == ord("5") else "PGDN")
                         i += 4
                         continue
+                    i += 3
+                    continue
+                if nxt == ord("O"):
+                    if i + 2 >= len(buf):
+                        break
+                    code = buf[i + 2]
+                    if code == ord("A"):
+                        keys.append("UP")
+                    elif code == ord("B"):
+                        keys.append("DOWN")
+                    elif code == ord("C"):
+                        keys.append("RIGHT")
+                    elif code == ord("D"):
+                        keys.append("LEFT")
                     i += 3
                     continue
                 keys.append("ESC")
@@ -883,8 +999,9 @@ class TommyfiTUI:
             self._set_status("CUDA spatial engine not built (run: make -C spatial).", err=True)
             return
         self.db.update_history(title, url)
+        self._queue_rec_fetch(title, url)
         stdin_fd = sys.stdin.fileno()
-        self._write_stdout(b"\x1b[r\x1b[0m\x1b[?25h\x1b[?1049l")
+        self._write_stdout(_MOUSE_OFF + b"\x1b[r\x1b[0m\x1b[?25h\x1b[?1049l")
         if self._orig_termios is not None:
             termios.tcsetattr(stdin_fd, termios.TCSADRAIN, self._orig_termios)
         prev_winch = signal.signal(signal.SIGWINCH, signal.SIG_DFL)
@@ -898,13 +1015,66 @@ class TommyfiTUI:
         finally:
             signal.signal(signal.SIGWINCH, prev_winch)
             tty.setcbreak(stdin_fd)
-            self._write_stdout(b"\x1b[?1049h\x1b[r\x1b[0m\x1b[2J\x1b[?25l")
+            self._write_stdout(b"\x1b[?1049h\x1b[r\x1b[0m\x1b[2J\x1b[?25l" + _MOUSE_ON)
             self.rows, self.cols = get_term_size()
             self.dirty = True
         if rc != 0:
             self._set_status("Spatial stage closed with an error.", err=True)
         else:
             self._set_status(f"Returned from 3D Spatial: '{title}'")
+
+    def _launch_beatmaker(self, kit: str = "trap_808", autoplay: bool = False) -> None:
+        if not os.path.isfile(BEATS_BIN) or not os.path.isfile(BEATS_UI):
+            self._set_status("Beat engine not built (run: make -C beats).", err=True)
+            return
+        stdin_fd = sys.stdin.fileno()
+        self._write_stdout(_MOUSE_OFF + b"\x1b[r\x1b[0m\x1b[?25h\x1b[?1049l")
+        if self._orig_termios is not None:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, self._orig_termios)
+        prev_winch = signal.signal(signal.SIGWINCH, signal.SIG_DFL)
+        rc = 0
+        try:
+            cmd = [sys.executable, BEATS_UI]
+            if kit:
+                cmd.extend(["--kit", kit])
+            if autoplay:
+                cmd.append("--autoplay")
+            proc = subprocess.run(cmd, check=False)
+            rc = proc.returncode
+        finally:
+            signal.signal(signal.SIGWINCH, prev_winch)
+            tty.setcbreak(stdin_fd)
+            self._write_stdout(b"\x1b[?1049h\x1b[r\x1b[0m\x1b[2J\x1b[?25l" + _MOUSE_ON)
+            self.rows, self.cols = get_term_size()
+            self.dirty = True
+        if rc != 0:
+            self._set_status("Beat Maker closed with an error.", err=True)
+        else:
+            self._set_status("Returned from Live Beat Maker.")
+
+    def _launch_mixer(self) -> None:
+        if not os.path.isfile(MIXER_BIN) or not os.path.isfile(MIXER_UI):
+            self._set_status("Mixer engine not built (run: make -C mixer).", err=True)
+            return
+        stdin_fd = sys.stdin.fileno()
+        self._write_stdout(_MOUSE_OFF + b"\x1b[r\x1b[0m\x1b[?25h\x1b[?1049l")
+        if self._orig_termios is not None:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, self._orig_termios)
+        prev_winch = signal.signal(signal.SIGWINCH, signal.SIG_DFL)
+        rc = 0
+        try:
+            proc = subprocess.run([sys.executable, MIXER_UI], check=False)
+            rc = proc.returncode
+        finally:
+            signal.signal(signal.SIGWINCH, prev_winch)
+            tty.setcbreak(stdin_fd)
+            self._write_stdout(b"\x1b[?1049h\x1b[r\x1b[0m\x1b[2J\x1b[?25l" + _MOUSE_ON)
+            self.rows, self.cols = get_term_size()
+            self.dirty = True
+        if rc != 0:
+            self._set_status("Mixer closed with an error.", err=True)
+        else:
+            self._set_status("Returned from DJ Mixer.")
 
     # ---- Playback handoff to nowplaying_ui.py ----
     def _run_nowplaying(self, title: str, url: str, context: str) -> tuple[int, str, str]:
@@ -947,7 +1117,7 @@ class TommyfiTUI:
 
         # Temporarily restore terminal before handing control to nowplaying_ui.py.
         stdin_fd = sys.stdin.fileno()
-        self._write_stdout(b"\x1b[r\x1b[0m\x1b[?25h\x1b[?1049l")
+        self._write_stdout(_MOUSE_OFF + b"\x1b[r\x1b[0m\x1b[?25h\x1b[?1049l")
         if self._orig_termios is not None:
             termios.tcsetattr(stdin_fd, termios.TCSADRAIN, self._orig_termios)
         prev_winch = signal.signal(signal.SIGWINCH, signal.SIG_DFL)
@@ -959,7 +1129,7 @@ class TommyfiTUI:
         finally:
             signal.signal(signal.SIGWINCH, prev_winch)
             tty.setcbreak(stdin_fd)
-            self._write_stdout(b"\x1b[?1049h\x1b[r\x1b[0m\x1b[2J\x1b[?25l")
+            self._write_stdout(b"\x1b[?1049h\x1b[r\x1b[0m\x1b[2J\x1b[?25l" + _MOUSE_ON)
             self.rows, self.cols = get_term_size()
             self.dirty = True
 
@@ -1023,6 +1193,7 @@ class TommyfiTUI:
             ct, cu = session_t[pos], session_u[pos]
             last_t, last_u = ct, cu
             seen.add(autoplay_key(ct, cu))
+            self._queue_rec_fetch(ct, cu)
 
             if cur_is_pl and pos < base_len:
                 ctx = f"Playlist '{cur_pl_name}' ({pos + 1}/{base_len})"
@@ -1116,6 +1287,12 @@ class TommyfiTUI:
         raw = raw.strip()
         if raw == "!shuffle":
             self._shuffle_favs()
+        elif raw == "!beats":
+            self._launch_beatmaker()
+        elif raw.startswith("!beats "):
+            self._launch_beatmaker(raw[7:].strip() or "trap_808")
+        elif raw == "!mixer":
+            self._launch_mixer()
         elif raw == "!eq":
             self._switch_tab(4)
         elif raw.startswith("!eq "):
@@ -1309,10 +1486,9 @@ class TommyfiTUI:
                     known = self.db.known_users()
                     name = known[0] if known else "default"
                 self.db.login(name)
-                self.screen = "main"
-                self.tab = 0
-                self.search_typing = True
+                self.screen = "home"
                 self._refresh_search_favs()
+                self._refresh_fyp(shuffle=False)
                 self._set_status(f"Welcome, {self.db.username} ({self.db.role}) | EQ: {self.db.active_eq}")
             elif key in ("\x7f", "\x08"):
                 self.login_input = self.login_input[:-1]
@@ -1325,6 +1501,52 @@ class TommyfiTUI:
             elif len(key) == 1 and ord(key) >= 32:
                 self.login_input += key
                 self.dirty = True
+            return
+
+        if self.screen == "home":
+            if key.startswith("MOUSE:"):
+                _, b_s, c_s, r_s, kind = key.split(":")
+                self._handle_home_mouse(int(b_s), int(c_s), int(r_s), kind)
+                return
+            if key in ("q", "Q", "ESC"):
+                self.running = False
+            elif key == "LEFT" and self.fyp_items:
+                self.fyp_sel = (self.fyp_sel - 1) % len(self.fyp_items)
+                self.dirty = True
+            elif key == "RIGHT" and self.fyp_items:
+                self.fyp_sel = (self.fyp_sel + 1) % len(self.fyp_items)
+                self.dirty = True
+            elif key in ("\r", "\n") and self.fyp_items:
+                it = self.fyp_items[self.fyp_sel]
+                self._play_session("FYP", [it["title"]], [it["url"]], 0, False)
+                self._refresh_fyp(shuffle=False)
+            elif key in ("x", "X") and self.fyp_items:
+                it = self.fyp_items[self.fyp_sel]
+                self._launch_spatial(it["title"], it["url"])
+                self._refresh_fyp(shuffle=False)
+            elif key in ("r", "R"):
+                self._refresh_fyp(shuffle=True)
+                self._set_status("FYP shuffled!")
+            elif key == "/":
+                self.screen = "main"
+                self._switch_tab(0)
+            elif key == "\t":
+                self.screen = "main"
+                self.dirty = True
+            elif key in ("1", "2", "3", "4", "5", "6", "7"):
+                self.screen = "main"
+                self._switch_tab(int(key) - 1)
+            elif key in ("u", "U"):
+                self.screen = "login"
+                self.login_input = ""
+                self.dirty = True
+            elif key in ("b", "B"):
+                self._launch_beatmaker()
+            elif key in ("m", "M"):
+                self._launch_mixer()
+            return
+
+        if key.startswith("MOUSE:"):
             return
 
         if self.modal is not None:
@@ -1422,13 +1644,21 @@ class TommyfiTUI:
         if key == "SHIFT_TAB":
             self._switch_tab(self.tab - 1)
             return
-        if key in ("1", "2", "3", "4", "5"):
+        if key in ("1", "2", "3", "4", "5", "6", "7"):
             self._switch_tab(int(key) - 1)
+            return
+        if key in ("0", "h", "H"):
+            self.screen = "home"
+            self._refresh_fyp(shuffle=False)
+            self.dirty = True
             return
         if key == "u":
             self.screen = "login"
             self.login_input = ""
             self.dirty = True
+            return
+        if key in ("b", "B"):
+            self._launch_beatmaker()
             return
         if key == "/":
             if self.tab == 1:
@@ -1631,6 +1861,24 @@ class TommyfiTUI:
                 ok, msg = self.db.set_eq_profile(prof["name"], persist=True)
                 self._set_status(msg, err=not ok)
 
+        elif self.tab == 5:
+            if key == "UP":
+                self.sel = (self.sel - 1) % len(BEAT_KITS)
+                self.dirty = True
+            elif key == "DOWN":
+                self.sel = (self.sel + 1) % len(BEAT_KITS)
+                self.dirty = True
+            elif key in ("\r", "\n"):
+                kit_id = BEAT_KITS[self.sel][0]
+                self._launch_beatmaker(kit=kit_id, autoplay=False)
+            elif key in ("p", "P", " "):
+                kit_id = BEAT_KITS[self.sel][0]
+                self._launch_beatmaker(kit=kit_id, autoplay=True)
+
+        elif self.tab == 6:
+            if key in ("\r", "\n", " "):
+                self._launch_mixer()
+
     # ---- Rendering ----
     def _draw_box_line(self, row: int, inner_text: str, width: int, start_col: int, border_col: str, fg: str = "") -> str:
         rst = self._c("\x1b[0m")
@@ -1828,10 +2076,523 @@ class TommyfiTUI:
             buf.append(f"\x1b[{r};{left}H{bg}{em}│ {rst}{bg}{fg}{txt}{pad}{rst}{bg}{em} │{rst}")
         buf.append(f"\x1b[{top + 1 + len(lines)};{left}H{bg}{em}╰{'─' * (box_w - 2)}╯{rst}")
 
+    def _queue_rec_fetch(self, seed_title: str, seed_url: str, force: bool = False) -> None:
+        """Silently fetch & cache YouTube Mix/Radio recommendations in background."""
+        yt_id = extract_yt_id(seed_url)
+        if not yt_id:
+            return
+        with self._fyp_lock:
+            if yt_id in self._rec_inflight:
+                return
+            if not force and yt_id in self._rec_fetched_seeds:
+                return
+            self._rec_inflight.add(yt_id)
+
+        def _worker() -> None:
+            try:
+                hist_seen = {autoplay_key(t, u) for t, u, _ in self.db.load_history() if u}
+                hist_seen.add(autoplay_key(seed_title, seed_url))
+                cands = fetch_related_tracks(seed_title, seed_url, hist_seen)
+                added = self.db.add_recs(seed_title, cands[:12], max_items=60)
+                with self._fyp_lock:
+                    self._rec_fetched_seeds.add(yt_id)
+                if added > 0 and self.screen == "home":
+                    self._refresh_fyp(shuffle=False, backfill=False)
+            finally:
+                with self._fyp_lock:
+                    self._rec_inflight.discard(yt_id)
+                    self.dirty = True
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_fyp(self, shuffle: bool = False, backfill: bool = True) -> None:
+        """Build FYP carousel blending cached YT recommendations + past listening history."""
+        stems_root = os.path.join(DATA_DIR, "stems")
+        fav_urls = {u for _, u in self.db.favourites}
+        seen_keys: set[str] = set()
+
+        def _has_3d_stems(url: str) -> bool:
+            yt_id = extract_yt_id(url)
+            if not yt_id:
+                return False
+            d = os.path.join(stems_root, f"yt_{yt_id}")
+            return os.path.isfile(os.path.join(d, "vocals.wav"))
+
+        # 1. Cached YouTube recommendations (fresh discoveries!)
+        rec_items: list[dict[str, Any]] = []
+        raw_recs = self.db.load_recs()
+        for r in raw_recs:
+            t = str(r.get("title", ""))
+            u = str(r.get("url", ""))
+            k = autoplay_key(t, u)
+            if not t or not u or k in seen_keys:
+                continue
+            seen_keys.add(k)
+            rec_items.append({
+                "title": t,
+                "url": u,
+                "has_3d": _has_3d_stems(u),
+                "is_fav": u in fav_urls,
+                "src": "REC",
+                "seed": str(r.get("seed", "")),
+            })
+
+        # 2. Past listening history
+        hist_items: list[dict[str, Any]] = []
+        raw_hist = self.db.load_history()
+        for title, url, _tag in raw_hist:
+            if not url:
+                continue
+            k = autoplay_key(title, url)
+            if k in seen_keys:
+                continue
+            seen_keys.add(k)
+            hist_items.append({
+                "title": title,
+                "url": url,
+                "has_3d": _has_3d_stems(url),
+                "is_fav": url in fav_urls,
+                "src": "HIST",
+                "seed": "",
+            })
+
+        # Silently seed recommendation cache from most recent YT play on first run!
+        if backfill and len(raw_recs) < 4:
+            for htitle, hurl, _ in raw_hist:
+                if extract_yt_id(hurl):
+                    self._queue_rec_fetch(htitle, hurl)
+                    break
+
+        # Interleave fresh [REC] picks with past [HIST] plays
+        items: list[dict[str, Any]] = []
+        if rec_items and hist_items:
+            ri = hi = 0
+            while ri < len(rec_items) or hi < len(hist_items):
+                if ri < len(rec_items):
+                    items.append(rec_items[ri]); ri += 1
+                if ri < len(rec_items):
+                    items.append(rec_items[ri]); ri += 1
+                if hi < len(hist_items):
+                    items.append(hist_items[hi]); hi += 1
+        else:
+            items = rec_items + hist_items
+
+        # Gently pad if still sparse
+        if len(items) < 5:
+            for title, url in self.db.favourites:
+                k = autoplay_key(title, url)
+                if not url or k in seen_keys:
+                    continue
+                seen_keys.add(k)
+                items.append({
+                    "title": title,
+                    "url": url,
+                    "has_3d": _has_3d_stems(url),
+                    "is_fav": True,
+                    "src": "FAV",
+                    "seed": "",
+                })
+                if len(items) >= 10:
+                    break
+
+        if shuffle and len(items) > 1:
+            random.shuffle(items)
+            self.fyp_sel = 0
+        else:
+            self.fyp_sel = min(self.fyp_sel, max(0, len(items) - 1))
+        self.fyp_items = items
+        self.dirty = True
+
+    def _get_fyp_art(self, url: str, tw: int, th: int) -> list[str]:
+        """Return half-block album art lines (async cached) or synthwave fallback."""
+        if tw <= 0 or th <= 0:
+            return []
+        key = (url, tw, th)
+        with self._fyp_lock:
+            cached_lines = self._fyp_art_cache.get(key)
+            if cached_lines is not None:
+                return cached_lines
+            img = self._fyp_img_cache.get(url)
+            need_fetch = (url not in self._fyp_img_cache) and (url not in self._fyp_inflight)
+            if need_fetch:
+                self._fyp_inflight.add(url)
+
+        if img is not None and img is not False and thumbnail_ascii is not None:
+            try:
+                lines = thumbnail_ascii.render_image_lines(img, tw, th, mode="blocks")
+                if lines:
+                    with self._fyp_lock:
+                        self._fyp_art_cache[key] = lines
+                    return lines
+            except Exception:
+                pass
+
+        if need_fetch and thumbnail_ascii is not None and not self.no_color:
+            def _fetch(u: str = url) -> None:
+                loaded = None
+                try:
+                    loaded = thumbnail_ascii.load_thumbnail_image(u, use_cache=True, timeout=3.5)
+                except Exception:
+                    loaded = None
+                with self._fyp_lock:
+                    self._fyp_inflight.discard(u)
+                    self._fyp_img_cache[u] = loaded if loaded is not None else False
+                self.dirty = True
+            threading.Thread(target=_fetch, daemon=True).start()
+
+        # Synthwave neon disc / waveform placeholder while loading or offline
+        rst = self._c("\x1b[0m")
+        bg_art = self._c("\x1b[48;2;18;12;34m")
+        pink = self._c("\x1b[38;2;255;42;133m")
+        cyan = self._c("\x1b[38;2;0;240;255m")
+        vio = self._c("\x1b[38;2;115;78;170m")
+        bars = "▁▂▃▄▅▆▇█▇▆▅▄▃▂"
+        out: list[str] = []
+        mid_r = th // 2
+        for ri in range(th):
+            if ri == mid_r:
+                wave = "".join(bars[(ci + len(url)) % len(bars)] for ci in range(max(0, tw - 4)))
+                line = f"  {cyan}{wave}{rst}"
+                pad = max(0, tw - 2 - len(wave))
+                out.append(f"{bg_art}{line}{bg_art}{' ' * pad}{rst}")
+            elif ri == mid_r - 1:
+                lbl = "◈ ◈ ◈"
+                lp = max(0, (tw - len(lbl)) // 2)
+                rp = max(0, tw - len(lbl) - lp)
+                out.append(f"{bg_art}{' ' * lp}{pink}{lbl}{bg_art}{' ' * rp}{rst}")
+            elif ri == mid_r + 1:
+                lbl = "AUDIO"
+                lp = max(0, (tw - len(lbl)) // 2)
+                rp = max(0, tw - len(lbl) - lp)
+                out.append(f"{bg_art}{' ' * lp}{vio}{lbl}{bg_art}{' ' * rp}{rst}")
+            else:
+                out.append(f"{bg_art}{' ' * tw}{rst}")
+        return out
+
+    def _handle_home_mouse(self, btn: int, col: int, row: int, kind: str) -> None:
+        if kind != "press":
+            return
+        if btn & 64:
+            if self.fyp_items:
+                delta = -1 if (btn & 1) == 0 else 1
+                self.fyp_sel = (self.fyp_sel + delta) % len(self.fyp_items)
+                self.dirty = True
+            return
+        base_btn = btn & 3
+        ev = "left" if base_btn == 0 else ("right" if base_btn == 2 else "")
+        if not ev:
+            return
+        for ry, x1, x2, cb in reversed(self._fyp_hitboxes):
+            if row == ry and x1 <= col <= x2:
+                cb(ev)
+                return
+
+    def _wrap_card_title(self, text: str, width: int, max_lines: int = 2) -> list[str]:
+        words = sanitize_text(text).split()
+        if not words:
+            return ["Untitled"]
+        lines: list[str] = []
+        cur = ""
+        for w in words:
+            cand = f"{cur} {w}".strip()
+            if display_width(cand) <= width:
+                cur = cand
+            else:
+                if cur:
+                    lines.append(cur)
+                    if len(lines) == max_lines - 1:
+                        cur = w
+                        break
+                    cur = w
+                else:
+                    lines.append(truncate_width(w, width))
+                    cur = ""
+                    if len(lines) == max_lines:
+                        break
+        if len(lines) < max_lines and cur:
+            lines.append(truncate_width(cur, width))
+        while len(lines) < max_lines:
+            lines.append("")
+        return lines[:max_lines]
+
+    def _render_home(self) -> None:
+        """Retro-cyberpunk Homepage with horizontal FYP Neon Card Carousel."""
+        rows, cols = self.rows, self.cols
+        self._fyp_hitboxes = []
+        rst = self._c("\x1b[0m")
+        bg = self._c("\x1b[48;2;9;6;18m")
+        card_bg_sel = self._c("\x1b[48;2;20;14;40m")
+        card_bg = self._c("\x1b[48;2;14;10;28m")
+        cyan = self._c("\x1b[1;38;2;0;240;255m")
+        cyan_dim = self._c("\x1b[38;2;0;165;190m")
+        pink = self._c("\x1b[1;38;2;255;42;133m")
+        pink_soft = self._c("\x1b[38;2;195;38;118m")
+        violet = self._c("\x1b[38;2;92;64;138m")
+        amber = self._c("\x1b[1;38;2;255;209;102m")
+        white = self._c("\x1b[1;38;2;240;244;255m")
+        muted = self._c("\x1b[38;2;150;138;178m")
+        grid_hi = self._c("\x1b[38;2;152;52;145m")
+        grid_lo = self._c("\x1b[38;2;72;32;98m")
+
+        buf: list[str] = ["\x1b[?25l\x1b[H"]
+
+        # Deep midnight cyberpunk void backdrop
+        for r in range(1, rows + 1):
+            buf.append(f"\x1b[{r};1H{bg}\x1b[2K")
+
+        if cols >= 20 and rows >= 12:
+            inner_w = cols - 4
+            # Outer neon frame
+            buf.append(f"\x1b[1;2H{bg}{cyan}┏{pink}{'━' * inner_w}{cyan}┓{rst}")
+            for r in range(2, rows - 1):
+                edge_col = pink_soft if (r % 2 == 0) else violet
+                buf.append(f"\x1b[{r};2H{bg}{edge_col}┃{rst}")
+                buf.append(f"\x1b[{r};{cols - 1}H{bg}{edge_col}┃{rst}")
+            buf.append(f"\x1b[{rows - 1};2H{bg}{cyan}┗{pink}{'━' * inner_w}{cyan}┛{rst}")
+
+            # Header strip
+            left_hdr = " ◈ TOMMYFI // HOME "
+            eq_lbl = self.db.active_eq or "off"
+            user_lbl = self.db.username or "guest"
+            right_hdr = f" USR:{user_lbl} │ EQ:{eq_lbl} │ SYS:ON "
+            if display_width(left_hdr) + display_width(right_hdr) + 2 < inner_w:
+                buf.append(f"\x1b[2;3H{bg}{cyan}{left_hdr}{rst}")
+                rx = cols - 2 - display_width(right_hdr)
+                buf.append(f"\x1b[2;{rx}H{bg}{amber}{right_hdr}{rst}")
+            else:
+                buf.append(f"\x1b[2;3H{bg}{cyan}{truncate_width(left_hdr, inner_w)}{rst}")
+
+            div_left = min(inner_w, max(6, inner_w // 2))
+            div_right = inner_w - div_left
+            buf.append(f"\x1b[3;3H{bg}{cyan_dim}{'─' * div_left}{pink_soft}{'─' * div_right}{rst}")
+
+            # Horizon grid region at bottom
+            has_grid = rows >= 22
+            canvas_bot = (rows - 6) if has_grid else (rows - 2)
+            if has_grid:
+                horizon_r = rows - 5
+                buf.append(f"\x1b[{horizon_r};3H{bg}{pink}{'─' * inner_w}{rst}")
+                for step_i, gr in enumerate(range(horizon_r + 1, rows - 1)):
+                    gcol = grid_hi if step_i == 0 else grid_lo
+                    line_chars = [" "] * inner_w
+                    mid = inner_w // 2
+                    spread = 4 + step_i * 3
+                    for k in range(-6, 7):
+                        pos = mid + k * spread
+                        if 0 <= pos < inner_w:
+                            line_chars[pos] = "│" if k == 0 else ("╱" if k < 0 else "╲")
+                    if step_i == 1:
+                        for c_i in range(0, inner_w, 2):
+                            if line_chars[c_i] == " ":
+                                line_chars[c_i] = "─"
+                    buf.append(f"\x1b[{gr};3H{bg}{gcol}{''.join(line_chars)}{rst}")
+
+            # Section header inside canvas: // FOR YOU + live rec count + [SHUFFLE] button
+            sec_r = 5
+            rec_cnt = sum(1 for x in self.fyp_items if x.get("src") == "REC")
+            with self._fyp_lock:
+                syncing = bool(self._rec_inflight)
+            if syncing:
+                sub = "· SYNCING YT RECS..."
+            elif rec_cnt > 0:
+                sub = f"· {rec_cnt} NEW RECS + YOUR PLAYS"
+            else:
+                sub = "· BASED ON YOUR PLAYS"
+            buf.append(f"\x1b[{sec_r};5H{bg}{pink}// FOR YOU{rst} {violet}{sub}{rst}")
+            shuf_lbl = " [R] SHUFFLE "
+            shuf_x = cols - 4 - len(shuf_lbl)
+            if shuf_x > 36:
+                buf.append(f"\x1b[{sec_r};{shuf_x}H{self._c('\x1b[48;2;42;18;58m')}{amber}{shuf_lbl}{rst}")
+                self._fyp_hitboxes.append((
+                    sec_r, shuf_x, shuf_x + len(shuf_lbl) - 1,
+                    lambda ev: (self._refresh_fyp(shuffle=True), self._set_status("FYP shuffled!")) if ev == "left" else None,
+                ))
+
+            items = self.fyp_items
+            if not items:
+                msg = "No listening history yet — press [/] to search and play your first song!"
+                buf.append(f"\x1b[{(sec_r + canvas_bot) // 2};{max(4, (cols - len(msg)) // 2)}H{bg}{muted}{truncate_width(msg, inner_w - 4)}{rst}")
+            else:
+                avail_w = inner_w - 10  # room for ◄ / ► arrows
+                avail_h = max(8, canvas_bot - (sec_r + 1) - 3)  # room for dots + pills
+                n_vis = 3 if avail_w >= 78 else (2 if avail_w >= 50 else 1)
+                n_vis = min(n_vis, len(items))
+                gap = 2
+                card_w = max(20, min(30, (avail_w - gap * (n_vis - 1)) // n_vis))
+                art_w = card_w - 4
+                # Half-block art uses 1:1 visual aspect; keep card height crisp & balanced
+                art_h = max(4, min(9, avail_h - 6))
+                card_h = art_h + 6  # top + art + blank + 2 title + badges + bottom
+                total_cards_w = n_vis * card_w + (n_vis - 1) * gap
+                start_x = 3 + max(0, (inner_w - total_cards_w) // 2)
+                card_top = sec_r + 1 + max(0, (avail_h - card_h) // 2)
+
+                # Center window around self.fyp_sel
+                half = n_vis // 2
+                start_idx = max(0, min(len(items) - n_vis, self.fyp_sel - half))
+
+                # Clickable ◄ / ► arrows flanking the carousel
+                arrow_r = card_top + card_h // 2
+                if len(items) > 1 and start_x >= 6:
+                    lx = start_x - 4
+                    buf.append(f"\x1b[{arrow_r};{lx}H{self._c('\x1b[48;2;24;16;46m')}{cyan} ◄ {rst}")
+                    self._fyp_hitboxes.append((
+                        arrow_r, lx, lx + 2,
+                        lambda ev: (setattr(self, "fyp_sel", (self.fyp_sel - 1) % len(self.fyp_items)), setattr(self, "dirty", True)) if ev == "left" else None,
+                    ))
+                    rx_a = start_x + total_cards_w + 1
+                    buf.append(f"\x1b[{arrow_r};{rx_a}H{self._c('\x1b[48;2;24;16;46m')}{cyan} ► {rst}")
+                    self._fyp_hitboxes.append((
+                        arrow_r, rx_a, rx_a + 2,
+                        lambda ev: (setattr(self, "fyp_sel", (self.fyp_sel + 1) % len(self.fyp_items)), setattr(self, "dirty", True)) if ev == "left" else None,
+                    ))
+
+                # Draw visible neon track cards
+                for vi in range(n_vis):
+                    idx = start_idx + vi
+                    it = items[idx]
+                    is_sel = (idx == self.fyp_sel)
+                    cx = start_x + vi * (card_w + gap)
+                    cbg = card_bg_sel if is_sel else card_bg
+                    if is_sel:
+                        tl, tr, bl, br, hz, vt = "╔", "╗", "╚", "╝", "═", "║"
+                        bcol = cyan
+                    else:
+                        tl, tr, bl, br, hz, vt = "┌", "┐", "└", "┘", "─", "│"
+                        bcol = violet
+
+                    # Top border (pink highlight stripe on selected card!)
+                    if is_sel:
+                        buf.append(f"\x1b[{card_top};{cx}H{cbg}{cyan}{tl}{pink}{hz * (card_w - 2)}{cyan}{tr}{rst}")
+                    else:
+                        buf.append(f"\x1b[{card_top};{cx}H{cbg}{bcol}{tl}{hz * (card_w - 2)}{tr}{rst}")
+
+                    # Album art rows
+                    art_lines = self._get_fyp_art(it["url"], art_w, art_h)
+                    for ai in range(art_h):
+                        ry = card_top + 1 + ai
+                        buf.append(f"\x1b[{ry};{cx}H{cbg}{bcol}{vt}{cbg}{' ' * (card_w - 2)}{bcol}{vt}{rst}")
+                        if ai < len(art_lines):
+                            buf.append(f"\x1b[{ry};{cx + 2}H{art_lines[ai]}")
+
+                    # Spacer row
+                    sp_r = card_top + 1 + art_h
+                    buf.append(f"\x1b[{sp_r};{cx}H{cbg}{bcol}{vt}{cbg}{' ' * (card_w - 2)}{bcol}{vt}{rst}")
+
+                    # Title (2 lines)
+                    tlines = self._wrap_card_title(it["title"], card_w - 4, max_lines=2)
+                    tcol = white if is_sel else muted
+                    for ti in range(2):
+                        ry = sp_r + 1 + ti
+                        tstr = tlines[ti]
+                        pad = " " * max(0, (card_w - 4) - display_width(tstr))
+                        buf.append(f"\x1b[{ry};{cx}H{cbg}{bcol}{vt}{cbg} {tcol}{tstr}{pad} {bcol}{vt}{rst}")
+
+                    # Badges row
+                    br_r = sp_r + 3
+                    badge_parts = []
+                    badge_vis_w = 0
+                    if is_sel:
+                        badge_parts.append(f"{pink}▶ PLAY{rst}")
+                        badge_vis_w += 6
+                    if it.get("src") == "REC":
+                        if badge_parts:
+                            badge_parts.append(f"{cbg} ")
+                            badge_vis_w += 1
+                        badge_parts.append(f"{pink}[REC]{rst}")
+                        badge_vis_w += 5
+                    if it.get("has_3d"):
+                        if badge_parts and badge_vis_w + 5 <= card_w - 4:
+                            badge_parts.append(f"{cbg} ")
+                            badge_vis_w += 1
+                            badge_parts.append(f"{cyan}[3D]{rst}")
+                            badge_vis_w += 4
+                        elif not badge_parts:
+                            badge_parts.append(f"{cyan}[3D]{rst}")
+                            badge_vis_w += 4
+                    if it.get("is_fav") and badge_vis_w + 6 <= card_w - 4:
+                        if badge_parts:
+                            badge_parts.append(f"{cbg} ")
+                            badge_vis_w += 1
+                        badge_parts.append(f"{amber}[FAV]{rst}")
+                        badge_vis_w += 5
+                    if not badge_parts:
+                        badge_parts.append(f"{violet}HIST{rst}")
+                        badge_vis_w += 4
+                    bpad = " " * max(0, (card_w - 4) - badge_vis_w)
+                    buf.append(f"\x1b[{br_r};{cx}H{cbg}{bcol}{vt}{cbg} {''.join(badge_parts)}{cbg}{bpad} {bcol}{vt}{rst}")
+
+                    # Bottom border
+                    buf.append(f"\x1b[{card_top + card_h - 1};{cx}H{cbg}{bcol}{bl}{hz * (card_w - 2)}{br}{rst}")
+
+                    # Register full-card clickable hitbox!
+                    def _card_cb(ev: str, c_idx: int = idx, item: dict[str, Any] = it) -> None:
+                        if ev == "right":
+                            self.fyp_sel = c_idx
+                            self._launch_spatial(item["title"], item["url"])
+                            self._refresh_fyp(shuffle=False)
+                        elif ev == "left":
+                            if self.fyp_sel == c_idx:
+                                self._play_session("FYP", [item["title"]], [item["url"]], 0, False)
+                                self._refresh_fyp(shuffle=False)
+                            else:
+                                self.fyp_sel = c_idx
+                                self.dirty = True
+
+                    for ry in range(card_top, card_top + card_h):
+                        self._fyp_hitboxes.append((ry, cx, cx + card_w - 1, _card_cb))
+
+                # Glowing page dots below cards
+                dot_r = card_top + card_h + 1
+                if dot_r <= canvas_bot - 1:
+                    max_dots = min(len(items), 12)
+                    dot_start = max(0, min(len(items) - max_dots, self.fyp_sel - max_dots // 2))
+                    dots_s = []
+                    for di in range(max_dots):
+                        ai = dot_start + di
+                        dots_s.append(f"{pink}●{rst}" if ai == self.fyp_sel else f"{violet}·{rst}")
+                    dots_joined = f"{bg} ".join(dots_s)
+                    dots_w = max_dots * 2 - 1
+                    dx = 3 + max(0, (inner_w - dots_w) // 2)
+                    buf.append(f"\x1b[{dot_r};{dx}H{bg}{dots_joined}{rst}")
+
+            # Clickable retro-cyberpunk quick-nav pills above horizon
+            pill_r = canvas_bot - 1
+            if pill_r >= sec_r + 12 or not items:
+                pills = [
+                    (" / SEARCH ", 0, cyan_dim),
+                    (" FAVS ", 1, amber),
+                    (" LISTS ", 2, violet),
+                    (" BEATS ", 5, pink_soft),
+                    (" MIXER ", 6, cyan),
+                ]
+                total_pw = sum(len(lbl) for lbl, _, _ in pills) + (len(pills) - 1) * 2
+                if total_pw < inner_w - 2:
+                    px = 3 + max(0, (inner_w - total_pw) // 2)
+                    for lbl, t_idx, pcol in pills:
+                        buf.append(f"\x1b[{pill_r};{px}H{self._c('\x1b[48;2;20;14;38m')}{pcol}{lbl}{rst}")
+                        self._fyp_hitboxes.append((
+                            pill_r, px, px + len(lbl) - 1,
+                            lambda ev, ti=t_idx: (setattr(self, "screen", "main"), self._switch_tab(ti)) if ev == "left" else None,
+                        ))
+                        px += len(lbl) + 2
+
+        # Bottom quiet cyberpunk status / key bar
+        if self.status_msg and time.monotonic() < self.status_until:
+            buf.append(f"\x1b[{rows};2H{bg}{amber}{truncate_width(self.status_msg, max(1, cols - 3))}{rst}")
+        else:
+            hints = " [Click/←→] Browse  [Click Selected/Enter] Play  [R-Click/x] 3D  [r] Shuffle  [/] Search  [Tab] Tabs  [q] Quit "
+            buf.append(f"\x1b[{rows};2H{bg}{cyan_dim}{truncate_width(hints, max(1, cols - 3))}{rst}")
+
+        self._write_stdout("".join(buf).encode("utf-8"))
+
     def render(self) -> None:
         self.dirty = False
         if self.screen == "login":
             self._render_login()
+            return
+        if self.screen == "home":
+            self._render_home()
             return
 
         rows, cols = self.rows, self.cols
@@ -1878,7 +2639,8 @@ class TommyfiTUI:
         if self.tab == 0:
             mode_lbl = "YT searching..." if self.search_mode == "yt_loading" else ("YouTube" if self.search_mode == "yt" else "Favourites")
             cursor = "_" if self.search_typing else ""
-            prompt_line = truncate_width(f" / {self.search_query}{cursor}   [{mode_lbl}]", cols)
+            nav_lbl = "  [NAV: press 1-6 or Tab, / to type]" if not self.search_typing else ""
+            prompt_line = truncate_width(f" / {self.search_query}{cursor}   [{mode_lbl}]{nav_lbl}", cols)
             buf.append(f"\x1b[{body_start};1H\x1b[2K{em}{prompt_line}{rst}")
             buf.append(f"\x1b[{body_start + 1};1H\x1b[2K{dim} {'─' * max(0, cols - 2)}{rst}")
             rows_data = [
@@ -1889,7 +2651,7 @@ class TommyfiTUI:
                 for i, it in enumerate(self.search_results)
             ]
             self._render_list(buf, body_start + 2, max(0, body_h - 2), cols, rows_data)
-            hints = "[Enter] Play/YT  [Ctrl-Y] YT  [Tab] Tabs  [Esc] Nav  [q] Quit"
+            hints = "[Enter] Play/YT  [Ctrl-Y] YT  [!beats] Beat Maker  [Tab] Tabs  [Esc] Nav  [q] Quit"
 
         elif self.tab == 1:
             favs = self._filtered_favs()
@@ -1899,7 +2661,7 @@ class TommyfiTUI:
             buf.append(f"\x1b[{body_start};1H\x1b[2K{cy}{truncate_width(filt_hdr, cols)}{rst}")
             rows_data = [(f"{i + 1:2d}) {t}", "fav") for i, (t, _) in enumerate(favs)]
             self._render_list(buf, body_start + 1, max(0, body_h - 1), cols, rows_data)
-            hints = "[Enter] Play  [x] 3D  [s] Shuffle  [/] Filter  [a] Add  [d] Del  [q] Quit"
+            hints = "[Enter] Play  [x] 3D  [b] Beats  [s] Shuffle  [/] Filter  [a] Add  [d] Del  [q] Quit"
 
         elif self.tab == 2:
             if self.pl_open_path:
@@ -1917,16 +2679,16 @@ class TommyfiTUI:
                 buf.append(f"\x1b[{body_start};1H\x1b[2K{cy} Your Playlists ({len(pls)}){rst}")
                 rows_data = [(f"{i + 1:2d}) {name}", f"{cnt} songs") for i, (name, _, cnt) in enumerate(pls)]
                 self._render_list(buf, body_start + 1, max(0, body_h - 1), cols, rows_data)
-                hints = "[Enter] Open  [n] New  [d] Delete  [Tab] Tabs  [q] Quit"
+                hints = "[Enter] Open  [n] New  [d] Delete  [b] Beats  [Tab] Tabs  [q] Quit"
 
         elif self.tab == 3:
             hist = self.db.load_history()
             buf.append(f"\x1b[{body_start};1H\x1b[2K{cy} Listening History ({len(hist)}){rst}")
             rows_data = [(f"{i + 1:2d}) {t}", tag) for i, (t, _, tag) in enumerate(hist)]
             self._render_list(buf, body_start + 1, max(0, body_h - 1), cols, rows_data)
-            hints = "[Enter] Play  [Tab] Tabs  [/] Search  [u] User  [q] Quit"
+            hints = "[Enter] Play  [b] Beats  [Tab] Tabs  [/] Search  [u] User  [q] Quit"
 
-        else:  # EQ tab
+        elif self.tab == 4:  # EQ tab
             profiles = self.db.list_eq_profiles()
             buf.append(f"\x1b[{body_start};1H\x1b[2K{cy} EQ Profiles (active: {self.db.active_eq}){rst}")
             active_idx = next((i for i, p in enumerate(profiles) if p["name"] == self.db.active_eq), 0)
@@ -1946,7 +2708,40 @@ class TommyfiTUI:
                 extra_s = f"  [{', '.join(extras)}]" if extras else ""
                 buf.append(f"\x1b[{curve_row + 1};1H\x1b[2K {eq_lbl_row}")
                 buf.append(f"\x1b[{curve_row + 2};1H\x1b[2K {eq_bar_row}{cy}{extra_s}{rst}")
-            hints = "[↑/↓] Preview  [Enter] Apply  [Tab] Tabs  [u] User  [q] Quit"
+            hints = "[↑/↓] Preview  [Enter] Apply  [b] Beats  [Tab] Tabs  [u] User  [q] Quit"
+
+        elif self.tab == 5:  # Beats tab
+            buf.append(f"\x1b[{body_start};1H\x1b[2K{cy} Live Beat Maker — 50 Sounds · Mouse + Keyboard · 3D Spatial Export{rst}")
+            rows_data = [(f"{i + 1}) {kit:<14}  {desc}", bpm) for i, (kit, bpm, desc) in enumerate(BEAT_KITS)]
+            list_h = max(1, body_h - 3) if body_h >= 6 else max(0, body_h - 1)
+            self._render_list(buf, body_start + 1, list_h, cols, rows_data)
+            if body_h >= 6:
+                info_r = body_start + 1 + list_h
+                buf.append(f"\x1b[{info_r};1H\x1b[2K{border}{'─' * cols}{rst}")
+                buf.append(f"\x1b[{info_r + 1};1H\x1b[2K {dim}{truncate_width('Inside Beat Maker: Click/drag steps · Right-click = Roll · 1-8 Pads · p = 50 Sounds · X = 3D Stage', max(1, cols - 2))}{rst}")
+            hints = "[↑/↓] Kit  [Enter] Open Beat Maker  [Space] Open & Autoplay  [Tab] Tabs  [q] Quit"
+
+        else:  # Mixer tab
+            buf.append(f"\x1b[{body_start};1H\x1b[2K{cy} DJ Stem Mixer — 2 Decks · Crossfader · BPM/Speed · 4 Live Beat Adders{rst}")
+            stems_cnt = 0
+            stems_dir = os.path.join(DATA_DIR, "stems")
+            if os.path.isdir(stems_dir):
+                stems_cnt = sum(1 for n in os.listdir(stems_dir) if os.path.isfile(os.path.join(stems_dir, n, "vocals.wav")))
+            beats_dir = os.path.join(DATA_DIR, "beats")
+            beats_cnt = 0
+            if os.path.isdir(beats_dir):
+                beats_cnt = sum(1 for n in os.listdir(beats_dir) if n.endswith(".json"))
+            rows_data = [
+                ("▶ Launch Live DJ Mixer (Deck A + Deck B + 4 Beat Slots)", "READY"),
+                (f"  Cached Stemmed Songs available: {stems_cnt}", "stems"),
+                (f"  Saved Beats available: {beats_cnt} (+ 7 built-in kits)", "beats"),
+            ]
+            self._render_list(buf, body_start + 1, max(1, body_h - 3), cols, rows_data)
+            if body_h >= 6:
+                info_r = body_start + 1 + max(1, body_h - 3)
+                buf.append(f"\x1b[{info_r};1H\x1b[2K{border}{'─' * cols}{rst}")
+                buf.append(f"\x1b[{info_r + 1};1H\x1b[2K {dim}{truncate_width('Inside Mixer: Click LOAD on A/B · Drag Crossfader · VOC/INST isolate · +LOAD 4 beats · BPM syncs all!', max(1, cols - 2))}{rst}")
+            hints = "[Enter/Space] Open DJ Mixer  [Tab] Tabs  [q] Quit"
 
         # Bottom divider + status/keybar
         if rows >= 3:
@@ -1973,11 +2768,12 @@ class TommyfiTUI:
         prev_winch = signal.signal(signal.SIGWINCH, on_winch)
         try:
             tty.setcbreak(stdin_fd)
-            self._write_stdout(b"\x1b[?1049h\x1b[r\x1b[0m\x1b[2J\x1b[?25l")
+            self._write_stdout(b"\x1b[?1049h\x1b[r\x1b[0m\x1b[2J\x1b[?25l" + _MOUSE_ON)
             if self.initial_user:
                 self.db.login(self.initial_user)
-                self.screen = "main"
+                self.screen = "home"
                 self._refresh_search_favs()
+                self._refresh_fyp(shuffle=False)
                 self._set_status(f"Welcome, {self.db.username} ({self.db.role}) | EQ: {self.db.active_eq}")
 
             while self.running:
@@ -2014,7 +2810,7 @@ class TommyfiTUI:
                         break
         finally:
             signal.signal(signal.SIGWINCH, prev_winch)
-            self._write_stdout(b"\x1b[r\x1b[0m\x1b[?25h\x1b[?1049l")
+            self._write_stdout(_MOUSE_OFF + b"\x1b[r\x1b[0m\x1b[?25h\x1b[?1049l")
             termios.tcsetattr(stdin_fd, termios.TCSADRAIN, self._orig_termios)
             self.cleanup()
         return 0
